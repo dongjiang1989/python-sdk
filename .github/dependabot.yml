@@ -10,6 +10,20 @@ updates:
       python-packages:
         patterns:
           - "*"
+      python-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "npm"
+    directory: "/docs_site/browser_tests"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      docs-browser-tests:
+        patterns:
+          - "*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

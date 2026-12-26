@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, e9be7a8d0eb0a456, 565890a636288ecf, 6af7e49db9129ec3, 06b0238c174186af, 90c6043be435fcb0]
+  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, 32ef568335dd95a7, 54c684b5a91db504, 6af7e49db9129ec3, 06b0238c174186af, 0abc5ea5cb7ff6b3]
   tool: 1
 ---
 # Колбэки клиента {#client-callbacks}
@@ -63,7 +63,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
     `mode="legacy"` в вызове `Client(...)` стоит не просто так. По умолчанию `Client(...)` согласовывает современный
     вариант протокола, а в нём нет обратного канала (back-channel) для запросов от сервера к клиенту: `ctx.elicit`
     завершается ошибкой ещё до того, как колбэк успевает запуститься. Решает это не транспорт, а согласованный
-    протокол — и в памяти, и по URL одинаково. Фиксируйте `mode="legacy"` всякий раз, когда клиент должен
+    протокол. Фиксируйте `mode="legacy"` всякий раз, когда клиент должен
     отвечать на такие запросы; так делает каждый тест, стоящий за этой страницей. Подробнее — на странице **[Версии протокола](../protocol-versions.md)**.
 
     В сессии 2026-07-28 колбэк не бесполезен — просто данные поступают к нему иначе: когда инструмент возвращает
@@ -83,7 +83,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
 | `list_roots_callback=` | `"roots": {"listChanged": true}` |
 | ничего из этого | `{}` |
 
-Единственное уточнение — подвозможности сэмплирования (sampling): передайте `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` вместе с `sampling_callback`, если ваш обработчик сэмплирования поддерживает параметры `tools` / `tool_choice`. Сервер может отправлять их, только когда видит объявленную `sampling.tools`.
+У сэмплирования (sampling) есть вложенные возможности: передайте `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` вместе с `sampling_callback`, если ваш обработчик сэмплирования поддерживает параметры `tools` / `tool_choice`. Сервер может отправлять их, только когда видит объявленную возможность `sampling.tools`.
 
 `logging_callback` и `message_handler` в таблице нет. Они обрабатывают уведомления, а уведомлениям возможность не нужна.
 
@@ -115,6 +115,22 @@ result.structured_content  # {'result': ['elicitation']}
     Это ошибка протокола (`-32600`, *invalid request*), а не ошибка инструмента: модели нечего
     прочитать и повторить. Вот зачем нужен `client_features`: корректно написанный сервер
     проверяет, прежде чем спрашивать.
+
+### Объявление только одного режима элицитации {#declare-only-one-elicitation-mode}
+
+Допустим, клиент умеет показывать форму, но не может открыть URL. Сообщите об этом с помощью параметра `elicitation_capabilities`:
+
+```python title="client.py" hl_lines="5 20"
+--8<-- "docs_src/client_callbacks/tutorial005.py"
+```
+
+Теперь клиент объявляет `"elicitation": {"form": {}}`. Чтобы объявить только режим URL, укажите `url=UrlElicitationCapability()` вместо `form=`.
+
+Если сервер отправит запрос элицитации в необъявленном режиме, колбэк не запустится. SDK сам отклонит запрос с кодом `-32602` (*invalid params*):
+
+```text
+MCPError: Elicitation mode 'url' not supported
+```
 
 ## Устаревшая пара {#the-deprecated-pair}
 
@@ -151,4 +167,4 @@ result.structured_content  # {'result': ['elicitation']}
 * `sampling_callback` и `list_roots_callback` работают так же, но обслуживают устаревшие возможности; современные серверы вместо этого используют многораундовые запросы.
 * `logging_callback` и `message_handler` получают уведомления. Они ничего не объявляют.
 
-Первый аргумент `Client(...)` — объект транспорта. Все их виды описаны на странице **[Транспорты клиента](transports.md)**.
+Первый аргумент `Client(...)` выбирает транспорт. Все их виды описаны на странице **[Транспорты клиента](transports.md)**.

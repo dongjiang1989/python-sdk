@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [fea8d769ff9edeba, ce8e2ad42f29ef71, 0d705efb19cf99c2, 2fd7cf825e6d2b2c, 9adc400e8c88e854, 318893ad8e2e9924, 6b63ab96b34476c0]
+  sections: [fea8d769ff9edeba, ce8e2ad42f29ef71, 0d705efb19cf99c2, 17ccf3dcf2e8574d, 2d59658a4d32e47c, 318893ad8e2e9924, 6b63ab96b34476c0]
   tool: 1
 ---
 # Sunucunuzu çalıştırma {#running-your-server}
@@ -71,10 +71,17 @@ Her aktarımın kendi anahtar sözcük argümanları vardır ve hepsi `run()` ü
 * `host` / `port`: nerede dinleneceği. Varsayılanlar `127.0.0.1` ve `8000`.
 * `streamable_http_path`: MCP endpoint'inin bulunduğu yol. Varsayılan `/mcp`.
 * `json_response=True`: her POST'a SSE akışı yerine tek bir JSON gövdesiyle yanıt verir. Bu gövdede yanıttan başka hiçbir şeye yer yoktur; bu yüzden istek sırasında istemciye geri çağrı yapan bir araç (`ctx.elicit()`, örnekleme (sampling)) bu ayakta `NoBackChannelError` fırlatır ve sürmekte olan çağrıya bağlı bildirimler (`ctx.report_progress()` ile bildirilen ilerleme, çağrıya özel log mesajları) düşürülür; bağımsız `GET` akışı ilgisiz olanları taşımaya devam eder.
+* `json_cancel_on_disconnect=True`: `json_response=True` ile birlikte kullanıldığında, bir `2026-07-28`
+  istemcisinin bağlantısı kesilince, varsayılan SSE modunda olduğu gibi işleyiciyi iptal eder. Bkz. **[İptal](../handlers/cancellation.md)**.
 * `stateless_http=True`: istek başına yeni bir aktarım, oturum takibi yok.
 * `max_request_body_size`: bayt cinsinden kabul edilen en büyük istek gövdesi. Varsayılan olarak 4 MiB;
   daha büyük istekler, ayrıştırma veya oturum oluşturma öncesinde HTTP 413 alır. Bunu yalnızca meşru
   MCP mesajları bu boyutu aştığında yükseltin.
+* `session_idle_timeout`: eski nesil bir oturumun, sunucu onu kapatmadan önce sürmekte olan hiçbir şey
+  olmadan bekleyebileceği saniye sayısı. Varsayılan 1800. `None` bunu devre dışı bırakır. Bkz.
+  [Oturum ömrü ve sınırlar](legacy-clients.md#session-lifetime-and-limits).
+* `max_sessions`: bir sürecin aynı anda kaç eski nesil oturum tuttuğu. Varsayılan 10 000. `None`
+  sınırı kaldırır. Aynı bölümde ele alınır.
 * `event_store`, `retry_interval`, `transport_security`: kaldığı yerden devam edebilme ve DNS rebinding koruması. localhost dışında bir yere dağıtım yapana kadar bekleyebilirler; `transport_security` konusunu **[Dağıtım ve ölçekleme](deploy.md)** ele alır.
 
 !!! warning
@@ -96,7 +103,7 @@ Her aktarımın kendi anahtar sözcük argümanları vardır ve hepsi `run()` ü
 --8<-- "docs_src/run/tutorial003.py"
 ```
 
-* `log_level`: `MCPServer(...)` kurulduğu anda `logging.basicConfig()` fonksiyonuna verilir. Bu, **kök** logger'ı yapılandırır; dolayısıyla yalnızca SDK'nınkilerin değil, kendi logger'larınızın düzeyini de belirler. Varsayılan `"INFO"`.
+* `log_level`: `MCPServer(...)` kurulduğu anda `logging.basicConfig()` fonksiyonuna verilir. Bu, **kök** logger'ı yapılandırır; dolayısıyla yalnızca SDK'nınkilerin değil, kendi logger'larınızın düzeyini de belirler. Varsayılan `"INFO"`. Log tutmayı kendiniz yapılandırmak için `None` geçirin (bkz. **[Log tutma](../handlers/logging.md#the-level)**).
 * `debug`: HTTP aktarımlarının kurduğu Starlette uygulamasına iletilir. Varsayılan `False`.
 
 Her ikisi de çalışma zamanında geri okuyabileceğiniz `mcp.settings` üzerine yerleşir.

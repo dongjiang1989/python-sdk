@@ -1,13 +1,13 @@
 ---
 translation:
-  sections: ['4926721070127497', c52a1de2b6b32f40, 8e792bf8c7489ec6, 627195f7159e24ef]
+  sections: [5d13c2f0ba42c0d2, c52a1de2b6b32f40, 8e792bf8c7489ec6, f18045abed4c9456]
   tool: 1
 ---
 # Testes {#testing}
 
-O SDK Python traz uma classe `Client` com um **transporte em memória**: passe a ela o objeto do seu servidor e ela se conecta diretamente a ele.
+A classe `Client` do SDK, a mesma que se conecta a uma URL ou inicia um subprocesso, também se conecta **em memória**: passe a ela o objeto do seu servidor e ela conversa diretamente com ele.
 
-Sem subprocesso. Sem porta. Sem transporte nenhum. É a mesma ideia do `TestClient` do FastAPI.
+Sem subprocesso. Sem porta. Nada trafegando na rede. É a mesma ideia do `TestClient` do FastAPI.
 
 ## Uso básico {#basic-usage}
 
@@ -97,14 +97,14 @@ em vez da sanitizada.
 
 Deixe-a ligada nos testes. Em código de produção, ela não significa nada.
 
-## No mesmo processo por padrão {#in-process-by-default}
+## Neutro quanto à era por padrão {#era-neutral-by-default}
 
 !!! note
     `Client(mcp)` se conecta no mesmo processo e é **neutro quanto à era** por padrão: ele sonda o servidor e
     escolhe o caminho de protocolo adequado. Fixe `mode="legacy"` se o seu teste exercita semântica
     específica do modo legado (push de amostragem (sampling) ou de elicitação (elicitation), `message_handler`), e remova `raise_exceptions=True`
-    nesse caso: uma conexão legada nem sequer sanitiza, e a flag relança a
-    falha dentro da task do servidor em vez de no seu teste.
+    nesse caso: em uma conexão legada, a flag relança a falha dentro da task do servidor, e não
+    no seu teste. A exceção real fica no log do servidor, que o pytest exibe quando um teste falha.
 
 Essa única linha é também o motivo pelo qual esta documentação pode prometer que os exemplos funcionam: cada
 arquivo de exemplo é exercitado pela própria suíte de testes do SDK, quase todos exatamente por meio deste

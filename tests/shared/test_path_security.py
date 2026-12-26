@@ -1,5 +1,6 @@
 """Tests for filesystem path safety primitives."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -142,7 +143,14 @@ def test_safe_join_rejects_symlink_escape(tmp_path: Path):
     outside.mkdir()
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
-    (sandbox / "escape").symlink_to(outside)
+    try:
+        (sandbox / "escape").symlink_to(outside)
+    except OSError as exc:  # pragma: lax no cover
+        if sys.platform != "win32" or exc.winerror != 1314:  # ERROR_PRIVILEGE_NOT_HELD; a junction needs no privilege
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(sandbox / "escape"))
 
     with pytest.raises(PathEscapeError, match="escapes base"):
         safe_join(sandbox, "escape", "secret.txt")
@@ -157,3 +165,23 @@ def test_safe_join_base_equals_target(tmp_path: Path):
 def test_path_escape_error_is_value_error():
     with pytest.raises(ValueError):
         safe_join("/tmp", "/etc")
+
+
+def test_safe_join_rejects_sibling_prefix_directory(tmp_path: Path):
+    """A sibling directory sharing the base path as a string prefix still escapes."""
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    sibling = tmp_path / "sandbox_other"
+    sibling.mkdir()
+    with pytest.raises(PathEscapeError) as exc_info:
+        safe_join(sandbox, "..", "sandbox_other", "secret.txt")
+    assert str(exc_info.value) == f"Path {sibling.resolve() / 'secret.txt'} escapes base {sandbox.resolve()}"
+
+
+def test_safe_join_accepts_child_of_filesystem_root_base(tmp_path: Path):
+    """Joining a relative path onto a filesystem root base stays contained."""
+    root = Path(tmp_path.anchor)
+    assert (
+        safe_join(root, "nonexistent_mcp_test_dir", "file.txt")
+        == root.resolve() / "nonexistent_mcp_test_dir" / "file.txt"
+    )

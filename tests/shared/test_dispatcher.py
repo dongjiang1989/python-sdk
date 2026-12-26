@@ -26,7 +26,7 @@ from mcp_types import (
 from mcp.shared._compat import resync_tracer
 from mcp.shared.direct_dispatcher import DirectDispatcher, create_direct_dispatcher_pair
 from mcp.shared.dispatcher import DispatchContext, Dispatcher, OnNotify, OnNotifyIntercept, OnRequest, Outbound
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp.shared.transport_context import TransportContext
 
 from .conftest import PairFactory, direct_pair
@@ -45,7 +45,7 @@ def echo_handlers(recorder: Recorder) -> tuple[OnRequest, OnNotify]:
         ctx: DispatchContext[TransportContext], method: str, params: Mapping[str, Any] | None
     ) -> dict[str, Any]:
         # Strip `_meta` so JSON-RPC and direct dispatch record identically:
-        # the JSON-RPC outbound path always attaches `_meta` (otel injection).
+        # the JSON-RPC outbound path attaches `_meta` under a live tracer (otel injection).
         recorded = {k: v for k, v in (params or {}).items() if k != "_meta"} if params is not None else None
         recorder.requests.append((method, recorded))
         recorder.contexts.append(ctx)
@@ -138,7 +138,7 @@ async def test_send_raw_request_with_timeout_raises_mcperror_request_timeout(pai
         raise NotImplementedError
 
     async with running_pair(pair_factory, server_on_request=on_request) as (client, *_):
-        with anyio.fail_after(5), pytest.raises(MCPError) as exc:
+        with anyio.fail_after(5), pytest.raises(RequestTimeoutError) as exc:
             await client.send_raw_request("slow", None, {"timeout": 0})
     assert exc.value.error.code == REQUEST_TIMEOUT
 
@@ -231,6 +231,28 @@ async def test_ctx_progress_is_noop_when_caller_supplied_no_callback(pair_factor
 
 
 @pytest.mark.anyio
+async def test_raising_on_progress_callback_is_logged_and_request_still_succeeds(
+    pair_factory: PairFactory, caplog: pytest.LogCaptureFixture
+):
+    """A caller's `on_progress` callback that raises is logged and does not fail the request (SDK-defined)."""
+
+    async def server_on_request(
+        ctx: DispatchContext[TransportContext], method: str, params: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        await ctx.progress(0.5)
+        return {"ok": True}
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        raise RuntimeError("progress callback boom")
+
+    async with running_pair(pair_factory, server_on_request=server_on_request) as (client, *_):
+        with anyio.fail_after(5):
+            result = await client.send_raw_request("tools/call", None, {"on_progress": on_progress})
+    assert result == {"ok": True}
+    assert "progress callback raised" in caplog.text
+
+
+@pytest.mark.anyio
 async def test_ctx_message_metadata_is_none_when_transport_attaches_nothing(pair_factory: PairFactory):
     """Plain requests carry no transport metadata, so handlers see `None`."""
     async with running_pair(pair_factory) as (client, _server, _crec, srec):
@@ -302,7 +324,7 @@ async def test_direct_send_raw_request_to_never_run_peer_honors_timeout():
     c_req, c_notify = echo_handlers(Recorder())
     async with anyio.create_task_group() as tg:
         await tg.start(client.run, c_req, c_notify)
-        with anyio.fail_after(5), pytest.raises(MCPError) as exc:
+        with anyio.fail_after(5), pytest.raises(RequestTimeoutError) as exc:
             await client.send_raw_request("ping", None, {"timeout": 0})
         assert exc.value.error.code == REQUEST_TIMEOUT
         client.close()
@@ -318,7 +340,7 @@ async def test_direct_request_parked_waiting_for_peer_run_is_woken_by_peer_close
             await tg.start(client.run, c_req, c_notify)
 
             async def send() -> None:
-                with pytest.raises(MCPError) as exc:
+                with pytest.raises(ConnectionClosedError) as exc:
                     await client.send_raw_request("ping", None)
                 assert exc.value.error.code == CONNECTION_CLOSED
                 client.close()
@@ -334,7 +356,7 @@ async def test_direct_send_raw_request_after_local_close_raises_and_notify_is_dr
     drops fire-and-forget, matching JSONRPCDispatcher (SDK-defined)."""
     async with running_pair(direct_pair) as (client, _server, _crec, srec):
         pass  # exiting cancels both run() loops, closing both sides
-    with pytest.raises(MCPError) as exc:
+    with pytest.raises(ConnectionClosedError) as exc:
         await client.send_raw_request("ping", None)
     assert exc.value.error.code == CONNECTION_CLOSED
     await client.notify("notifications/roots/list_changed", None)
@@ -355,7 +377,7 @@ async def test_direct_inbound_after_peer_close_refuses_requests_and_drops_notifi
             await tg.start(client.run, c_req, c_notify)
             await tg.start(server.run, s_req, s_notify)
             client.close()
-            with pytest.raises(MCPError) as exc:
+            with pytest.raises(ConnectionClosedError) as exc:
                 await server.send_raw_request("roots/list", None)
             assert exc.value.error.code == CONNECTION_CLOSED
             await server.notify("notifications/message", None)
@@ -373,7 +395,7 @@ async def test_direct_inbound_to_closed_never_run_peer_fails_with_connection_clo
     with anyio.fail_after(5):
         async with anyio.create_task_group() as tg:
             await tg.start(client.run, c_req, c_notify)
-            with pytest.raises(MCPError) as exc:
+            with pytest.raises(ConnectionClosedError) as exc:
                 await client.send_raw_request("ping", None)
             assert exc.value.error.code == CONNECTION_CLOSED
             client.close()

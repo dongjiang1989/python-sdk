@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal, TypeVar, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
 
 import anyio
+import anyio.abc
 import anyio.lowlevel
+import httpx2
 import mcp_types as types
 from mcp_types import (
+    HEADER_MISMATCH,
     INVALID_PARAMS,
     CacheableResult,
     CallToolResult,
@@ -40,13 +44,15 @@ from mcp_types import (
     Result,
     ServerCapabilities,
 )
-from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
+from pydantic import BaseModel, ValidationError
 from typing_extensions import deprecated
 
 from mcp.client._input_required import DEFAULT_INPUT_REQUIRED_MAX_ROUNDS, run_input_required_driver
 from mcp.client._memory import InMemoryTransport
+from mcp.client._middleware import ClientMiddleware
 from mcp.client._probe import negotiate_auto
-from mcp.client._transport import Transport
+from mcp.client._transport import Transport, TransportStreams
 from mcp.client.caching import CacheConfig, CacheMode, ClientResponseCache, InMemoryResponseCacheStore
 from mcp.client.extension import ClaimContext, ClientExtension, NotificationBinding, ResultClaim
 from mcp.client.session import (
@@ -65,13 +71,19 @@ from mcp.client.subscriptions import ServerEvent, Subscription
 from mcp.client.subscriptions import listen as _listen
 from mcp.server import Server
 from mcp.server.mcpserver import MCPServer
-from mcp.server.runner import modern_on_request
+from mcp.server.runner import modern_on_notify, modern_on_request
+from mcp.shared._extensions import start_extensions
+from mcp.shared._httpx_utils import create_mcp_http_client
+from mcp.shared._per_request_error import PerRequestError, ungroup_per_request_error
 from mcp.shared.direct_dispatcher import create_direct_dispatcher_pair
 from mcp.shared.dispatcher import Dispatcher, ProgressFnT
 from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
 from mcp.shared.extension import validate_extension_identifier
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp.shared.subscriptions import event_to_notification
+
+if TYPE_CHECKING:
+    from mcp._method import Method
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +92,19 @@ ConnectMode = Literal["legacy", "auto"] | str
 initialize), or a modern protocol-version string (adopt directly). The ``str`` arm is for
 forward-compat; ``Client.__post_init__`` rejects anything outside that set at construction."""
 
+_RELIST_PAGE_CAP: Final = 100
+"""Page cap for the tools/list walk that follows a `HEADER_MISMATCH`: a paginator that never ends cannot hang a call."""
+
+_DEFAULT_CACHE: Final = CacheConfig()
+"""Compared by identity, to tell the default from an equal `CacheConfig` that the caller passed."""
+
 _T = TypeVar("_T")
 _ResultT = TypeVar("_ResultT")
 _CacheableT = TypeVar("_CacheableT", bound=CacheableResult)
 _PaginatedCacheableT = TypeVar("_PaginatedCacheableT", bound=PaginatedResult)
+_ParamsT = TypeVar("_ParamsT", bound=BaseModel)
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+_BoundT_co = TypeVar("_BoundT_co", covariant=True)
 
 _DEFAULT_LIST_MAX_PAGES = 64
 
@@ -122,6 +143,17 @@ are needed onto the exit stack and hand back the ``Dispatcher`` ``ClientSession`
 ``__aenter__`` reads them for the handshake step."""
 
 
+@asynccontextmanager
+async def _authenticated_transport(
+    url: str, auth: httpx2.Auth, *, keep_open_on_network_error: bool
+) -> AsyncGenerator[TransportStreams]:
+    async with (
+        create_mcp_http_client(auth=auth) as http,
+        streamable_http_client(url, http_client=http, keep_open_on_network_error=keep_open_on_network_error) as streams,
+    ):
+        yield streams
+
+
 def _connect_transport(transport: Transport) -> _Connector:
     """Connector for the stream-backed paths (URL, user-supplied ``Transport``)."""
 
@@ -130,6 +162,22 @@ def _connect_transport(transport: Transport) -> _Connector:
         return JSONRPCDispatcher(read_stream, write_stream)
 
     return connect
+
+
+async def _serve_inproc(
+    server: Server[Any], lifespan_state: Any, dispatcher: Dispatcher[Any], *, task_status: anyio.abc.TaskStatus[None]
+) -> None:
+    """Serve until `dispatcher` closes. As on a stream, the sender does not wait for a notification's handler."""
+    on_request = modern_on_request(server, lifespan_state)
+    on_notify = modern_on_notify(server, lifespan_state, LATEST_MODERN_VERSION)
+
+    async def handle_notification(*args: Any, task_status: anyio.abc.TaskStatus[None]) -> None:
+        task_status.started()
+        await on_notify(*args)
+
+    async with anyio.create_task_group() as tg:
+        await dispatcher.run(on_request, partial(tg.start, handle_notification), task_status=task_status)
+        tg.cancel_scope.cancel()
 
 
 def _connect_inproc(server: Server[Any]) -> _Connector:
@@ -146,8 +194,7 @@ def _connect_inproc(server: Server[Any]) -> _Connector:
         client_disp, server_disp = create_direct_dispatcher_pair(raise_handler_exceptions=raise_exceptions)
         tg = await exit_stack.enter_async_context(anyio.create_task_group())
         exit_stack.callback(server_disp.close)
-        on_request = modern_on_request(server, lifespan_state)
-        await tg.start(server_disp.run, on_request, _no_inbound_client_notifications)
+        await tg.start(_serve_inproc, server, lifespan_state, server_disp)
         return client_disp
 
     return connect
@@ -213,15 +260,8 @@ def _synthesize_discover(protocol_version: str) -> types.DiscoverResult:
     )
 
 
-async def _no_inbound_client_notifications(_dctx: Any, _method: str, _params: Mapping[str, Any] | None) -> None:
-    """Server-side inbound ``OnNotify`` for the modern in-process path — receives nothing.
-
-    At 2026-07-28 the spec defines no client→server notifications: ``initialized`` and
-    ``roots/list_changed`` are removed, and cancellation is structural (anyio scope cancel
-    through the direct await, not a notify). Server→client notifications (progress, log
-    messages) flow the other way via the per-request ``DispatchContext`` into the client's
-    callbacks, and are not seen here.
-    """
+class _SupportsBind(Protocol[_BoundT_co]):
+    def bind(self, client: Client, /) -> _BoundT_co: ...
 
 
 @dataclass(frozen=True)
@@ -232,6 +272,7 @@ class _FoldedExtensions:
     claims: dict[str, tuple[ResultClaim[Any], ...]] | None
     bindings: tuple[NotificationBinding[Any], ...] | None
     by_model: Mapping[type[Result], ResultClaim[Any]]
+    middleware: Sequence[ClientMiddleware] = ()
 
 
 def _fold_extensions(extensions: Sequence[ClientExtension] | None) -> _FoldedExtensions:
@@ -247,6 +288,7 @@ def _fold_extensions(extensions: Sequence[ClientExtension] | None) -> _FoldedExt
     claims: dict[str, tuple[ResultClaim[Any], ...]] = {}
     bindings: list[NotificationBinding[Any]] = []
     by_model: dict[type[Result], ResultClaim[Any]] = {}
+    middleware: list[ClientMiddleware] = []
     claim_owners: dict[str, str] = {}
     binding_owners: dict[str, str] = {}
     for extension in extensions:
@@ -287,7 +329,10 @@ def _fold_extensions(extensions: Sequence[ClientExtension] | None) -> _FoldedExt
                 raise ValueError(f"{both} notification method {binding.method!r}; a method can have only one observer")
             binding_owners[binding.method] = identifier
             bindings.append(binding)
-    return _FoldedExtensions(ad=ad, claims=claims or None, bindings=tuple(bindings) or None, by_model=by_model)
+        middleware += extension.middleware_layers()
+    return _FoldedExtensions(
+        ad=ad, claims=claims or None, bindings=tuple(bindings) or None, by_model=by_model, middleware=middleware
+    )
 
 
 @dataclass
@@ -300,17 +345,12 @@ class Client:
 
     Example:
         ```python
-        from mcp.client import Client
-        from mcp.server.mcpserver import MCPServer
+        import asyncio
 
-        server = MCPServer("test")
-
-        @server.tool()
-        def add(a: int, b: int) -> int:
-            return a + b
+        from mcp import Client
 
         async def main():
-            async with Client(server) as client:
+            async with Client("http://localhost:8000/mcp") as client:
                 result = await client.call_tool("add", {"a": 1, "b": 2})
 
         asyncio.run(main())
@@ -328,9 +368,17 @@ class Client:
 
     _: KW_ONLY
 
-    # TODO(Marcelo): When do `raise_exceptions=True` actually raises?
     raise_exceptions: bool = False
-    """Whether to raise exceptions from the server."""
+    """Show the original exception when an in-process server's request handler fails. Meant for tests.
+
+    Has no effect unless `server` is a `Server` or `MCPServer` instance. With `True`, an unexpected
+    exception that escapes a request handler is chained as the `__cause__` of the `MCPError` the
+    client raises. With `mode="legacy"` it is re-raised inside the server instead, so leaving
+    `async with Client(...)` raises an `ExceptionGroup` that contains it.
+
+    Failures the server already turns into a response are unaffected, such as an `MCPError` or an
+    exception in an `MCPServer` tool or resource. See the Testing guide.
+    """
 
     read_timeout_seconds: float | None = None
     """Timeout for read operations."""
@@ -380,19 +428,36 @@ class Client:
     elicitation_callback: ElicitationFnT | None = None
     """Callback for handling elicitation requests."""
 
+    elicitation_capabilities: types.ElicitationCapability | None = None
+    """Elicitation modes declared alongside `elicitation_callback`; no effect without it.
+
+    `None` (the default) declares form and URL, and an empty `ElicitationCapability()` means form only.
+    A request in an undeclared mode is refused with `INVALID_PARAMS` and never reaches the callback."""
+
     input_required_max_rounds: int = DEFAULT_INPUT_REQUIRED_MAX_ROUNDS
     """Cap on `InputRequiredResult` retry rounds before `call_tool` / `get_prompt` /
     `read_resource` give up. Use `client.session.<method>(..., allow_input_required=True)`
     to drive the loop manually instead."""
 
+    validate_tool_results: bool = True
+    """Whether `call_tool` checks a successful result against the tool's output schema.
+
+    `False` skips the check, and the `tools/list` request it sends when the tool hasn't been listed yet."""
+
     extensions: Sequence[ClientExtension] | None = None
     """Opt-in client extensions (SEP-2133).
 
     Each instance contributes its capability ad, its result claims (resolved
-    transparently by `call_tool`), and its notification bindings. For an
-    ad-only entry use `mcp.client.advertise(identifier, settings)`."""
+    transparently by `call_tool`), its notification bindings, and its middleware.
+    For an ad-only entry use `mcp.client.advertise(identifier, settings)`."""
 
-    cache: CacheConfig | None = field(default_factory=CacheConfig)
+    middleware: Sequence[ClientMiddleware] | None = None
+    """Middleware for the messages this client sends and receives, outermost first.
+
+    It runs outside the middleware of `extensions`. Adding middleware turns off the default `cache`.
+    Provisional: may change in a 2.x minor release."""
+
+    cache: CacheConfig | None = _DEFAULT_CACHE
     """Client-side response caching for the SEP-2549 cacheable methods (2026-07-28).
 
     The default `CacheConfig()` honors server `ttlMs`/`cacheScope` hints with a
@@ -400,7 +465,22 @@ class Client:
     disable. The cacheable verbs take a per-call `cache_mode` (see `CacheMode`);
     calls carrying `meta` always reach the server. A `CacheConfig` with a custom
     `store` requires `target_id` when the server is not a URL (no identity can be
-    derived)."""
+    derived).
+
+    A call served from the cache runs no middleware. So if you or an extension add middleware,
+    the client caches only if you pass a `CacheConfig`. Don't pass one if the middleware
+    can treat two identical calls differently, for example by adding the current user."""
+
+    keep_open_on_network_error: bool = False
+    """When `server` is a URL, keep the client open after a network error.
+
+    The call that failed raises `ConnectionClosedError`. By default the client closes instead,
+    and the `async with` block raises an `ExceptionGroup` that contains the network error.
+
+    Setting this with a `Transport` raises `ValueError`: pass it to `streamable_http_client` instead."""
+
+    auth: httpx2.Auth | None = field(default=None, repr=False)
+    """The `httpx2.Auth` to authenticate with, such as one from `mcp.client.oauth`. Requires `server` to be a URL."""
 
     list_max_pages: int = _DEFAULT_LIST_MAX_PAGES
     """Maximum number of pages to fetch during ``list_all_*`` auto-pagination.
@@ -416,6 +496,8 @@ class Client:
     _connect: _Connector = field(init=False, repr=False, compare=False)
     _response_cache: ClientResponseCache | None = field(init=False, default=None, repr=False, compare=False)
     _folded_extensions: _FoldedExtensions = field(init=False, repr=False, compare=False)
+    _registered_extensions: tuple[ClientExtension, ...] = field(init=False, repr=False, compare=False)
+    _extension_apis: dict[str, Any] = field(init=False, default_factory=dict[str, Any], repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.mode not in ("legacy", "auto") and self.mode not in MODERN_PROTOCOL_VERSIONS:
@@ -429,17 +511,33 @@ class Client:
             )
 
         self._folded_extensions = _fold_extensions(self.extensions)
+        self._registered_extensions = tuple(self.extensions or ())
 
         srv = self.server
+        if not isinstance(cast(object, self.auth), httpx2.Auth | None):  # httpx2's error could contain a token.
+            raise TypeError("auth= must be an httpx2.Auth. To send a token, pass BearerAuth(token)")
+        if self.auth is not None and not isinstance(srv, str):
+            raise ValueError("auth= requires server to be a URL. With a transport, set auth on its HTTP client")
         if isinstance(srv, MCPServer):
             srv = srv._lowlevel_server  # pyright: ignore[reportPrivateUsage]
         if isinstance(srv, Server):
             self._connect = _connect_inproc(srv)
+        elif isinstance(srv, str) and self.auth is not None:
+            transport = _authenticated_transport(
+                srv, self.auth, keep_open_on_network_error=self.keep_open_on_network_error
+            )
+            self._connect = _connect_transport(transport)
         elif isinstance(srv, str):
-            self._connect = _connect_transport(streamable_http_client(srv))
+            transport = streamable_http_client(srv, keep_open_on_network_error=self.keep_open_on_network_error)
+            self._connect = _connect_transport(transport)
         elif isinstance(srv, StdioServerParameters):
             self._connect = _connect_transport(stdio_client(srv))
         else:
+            if self.keep_open_on_network_error:
+                raise ValueError(
+                    "keep_open_on_network_error cannot be applied to an existing transport; "
+                    "pass it to streamable_http_client() instead"
+                )
             self._connect = _connect_transport(srv)
 
         if self.cache is not None:
@@ -463,6 +561,8 @@ class Client:
                 default_ttl_ms=config.default_ttl_ms,
                 clock=config.clock,
                 share_public=config.share_public,
+                # `auth` can switch accounts between requests. An application that sets `partition` uses only one.
+                store_private=self.auth is None or bool(config.partition),
                 # Lazy: the negotiated version is unknown until __aenter__'s handshake.
                 negotiated_version=lambda: self._session.protocol_version if self._session is not None else None,
             )
@@ -470,6 +570,10 @@ class Client:
     async def _build_session(self, exit_stack: AsyncExitStack) -> ClientSession:
         """Enter the resolved connector and return an un-entered ClientSession."""
         dispatcher = await self._connect(exit_stack, self.mode, self.raise_exceptions)
+        middleware = [*(self.middleware or ()), *self._folded_extensions.middleware]
+        if self.cache is _DEFAULT_CACHE and middleware:
+            # Middleware can make a result depend on something that is not in the cache key, such as the user.
+            self._response_cache = None
         message_handler = self.message_handler
         if self._response_cache is not None:
             message_handler = _evicting_message_handler(self._response_cache, self.message_handler)
@@ -484,18 +588,32 @@ class Client:
             message_handler=message_handler,
             client_info=self.client_info,
             elicitation_callback=self.elicitation_callback,
+            elicitation_capabilities=self.elicitation_capabilities,
             extensions=self._folded_extensions.ad,
             result_claims=self._folded_extensions.claims,
             notification_bindings=self._folded_extensions.bindings,
+            middleware=middleware,
+            validate_tool_results=self.validate_tool_results,
         )
+
+    def _start_extensions(self) -> None:
+        callbacks = {
+            "elicitation": self.elicitation_callback,
+            "roots": self.list_roots_callback,
+            "sampling": self.sampling_callback,
+        }
+        capabilities = {name for name, callback in callbacks.items() if callback}
+        start_extensions(self._registered_extensions, self._folded_extensions.ad or {}, capabilities)
 
     async def __aenter__(self) -> Client:
         """Enter the async context manager."""
         if self._entered:
             raise RuntimeError("Client is already entered; cannot reenter")
         self._entered = True
+        self._start_extensions()
 
         async with AsyncExitStack() as exit_stack:
+            exit_stack.enter_context(ungroup_per_request_error())  # First, so that it exits after every task group.
             session = await self._build_session(exit_stack)
             session = await exit_stack.enter_async_context(session)
 
@@ -532,6 +650,56 @@ class Client:
         if self._session is None:
             raise RuntimeError("Client must be used within an async context manager")
         return self._session
+
+    def extension(self, extension_type: type[_SupportsBind[_T]]) -> _T:
+        """Return the typed API of a registered extension: the result of its `bind(client)` method.
+
+        `bind` is called once for each client, so every call returns the same object.
+
+        Provisional: may change in a 2.x minor release.
+
+        Raises:
+            RuntimeError: If the client is not connected.
+            ValueError: If no extension of this type was registered.
+        """
+        _ = self.session  # Raises if the client is not connected.
+        for extension in self._registered_extensions:
+            if isinstance(extension, extension_type):
+                if extension.identifier not in self._extension_apis:
+                    self._extension_apis[extension.identifier] = cast(_SupportsBind[_T], extension).bind(self)
+                return self._extension_apis[extension.identifier]
+        raise ValueError(f"client extension {extension_type.__name__!r} is not registered")
+
+    async def request(
+        self,
+        method: Method[_ParamsT, _ModelT],
+        params: _ParamsT,
+        *,
+        read_timeout_seconds: float | None = None,
+        progress_callback: ProgressFnT | None = None,
+    ) -> _ModelT:
+        """Send a custom request and return its validated result.
+
+        Args:
+            method: The request to send.
+            params: The params of the request.
+            read_timeout_seconds: How long to wait for the result. Defaults to the
+                client's `read_timeout_seconds`.
+            progress_callback: Called with each progress notification the server sends
+                for this request.
+
+        Raises:
+            MCPError: The server responded with an error, the request timed out, or the connection closed.
+            RuntimeError: The server returned an `InputRequiredResult`, which a custom method cannot use.
+            pydantic.ValidationError: The result does not match `method.result_type`.
+        """
+        return await self.session.request(
+            method, params, read_timeout_seconds=read_timeout_seconds, progress_callback=progress_callback
+        )
+
+    async def notify(self, method: Method[_ParamsT, None], params: _ParamsT) -> None:
+        """Send a custom notification to the server."""
+        await self.session.notify(method, params)
 
     # TODO(maxisbey): the by-construction shape is for __aenter__ to return a connected-view
     # type whose protocol_version/server_capabilities are non-Optional fields,
@@ -817,13 +985,20 @@ class Client:
 
         Result shapes claimed by this client's `extensions` are finished by the
         owning claim's resolver, whose `CallToolResult` is returned; resolver
-        exceptions propagate as-is. To receive the claimed shape yourself, use
-        `client.session.call_tool(..., allow_claimed=True)`.
+        exceptions propagate as-is, except that `OAuthError` becomes `RuntimeError`.
+        To receive the claimed shape yourself, use `client.session.call_tool(..., allow_claimed=True)`.
+
+        On a 2026-07-28 connection, a call the server rejects with `HEADER_MISMATCH`
+        (this client has not listed the tool, or its input schema changed since) is
+        resent once after refetching the tool listing. A second rejection is raised,
+        and so is the first when the listing cannot be refetched.
 
         Args:
             name: The name of the tool to call.
             arguments: Arguments to pass to the tool.
-            read_timeout_seconds: Timeout for each underlying `tools/call` round.
+            read_timeout_seconds: Timeout for each underlying `tools/call` round, and
+                for the whole re-list after a `HEADER_MISMATCH`. Defaults to this
+                client's `read_timeout_seconds`.
             progress_callback: Callback for progress updates.
             input_responses: Responses to seed the first call with (e.g. when
                 resuming from a persisted `InputRequiredResult`).
@@ -840,7 +1015,7 @@ class Client:
                 conform to the negotiated protocol version.
         """
 
-        async def retry(r: InputResponses | None, s: str | None) -> CallToolResult | InputRequiredResult | Result:
+        async def send(r: InputResponses | None, s: str | None) -> CallToolResult | InputRequiredResult | Result:
             return await self.session.call_tool(
                 name,
                 arguments,
@@ -854,16 +1029,32 @@ class Client:
                 allow_claimed=True,
             )
 
+        async def retry(r: InputResponses | None, s: str | None) -> CallToolResult | InputRequiredResult | Result:
+            try:
+                return await send(r, s)
+            except MCPError as mismatch:
+                if mismatch.code != HEADER_MISMATCH or self.protocol_version not in MODERN_PROTOCOL_VERSIONS:
+                    raise
+                # The spec's recovery: the tool's listed schema is missing or stale, so re-list and resend once.
+                timeout = read_timeout_seconds if read_timeout_seconds is not None else self.read_timeout_seconds
+                try:
+                    with anyio.fail_after(timeout):
+                        await self._relist_tool(name)
+                except (MCPError, TimeoutError, ValidationError) as relist_error:
+                    raise mismatch from relist_error
+                return await send(r, s)
+
         result = await self._drive_input_required(await retry(input_responses, request_state), retry)
         if isinstance(result, CallToolResult):
             return result
         # Only claimed shapes reach this point, so the lookup is total.
         claim = self._folded_extensions.by_model[type(result)]
-        final = await claim.resolve(
-            result,
-            ClaimContext(session=self.session, tool_name=name, read_timeout_seconds=read_timeout_seconds),
-        )
-        if not final.is_error:
+        context = ClaimContext(session=self.session, tool_name=name, read_timeout_seconds=read_timeout_seconds)
+        try:
+            final = await claim.resolve(result, context)
+        except PerRequestError as exc:  # The caller would handle this by calling the tool again.
+            raise RuntimeError(f"Tool {name} was called, but its result could not be fetched: {exc}") from exc
+        if self.validate_tool_results and not final.is_error:
             # Match the direct path: revalidate the output schema, but never for isError results.
             await self.session.validate_tool_result(name, final)
         return final
@@ -987,6 +1178,15 @@ class Client:
                 hit, complete=hit.next_cursor is None
             ),
         )
+
+    async def _relist_tool(self, name: str) -> None:
+        """Refetch the tool listing from the server, page by page, until a page lists `name`."""
+        cursor: str | None = None
+        for _ in range(_RELIST_PAGE_CAP):
+            page = await self.list_tools(cursor=cursor, cache_mode="refresh")
+            cursor = page.next_cursor
+            if cursor is None or any(tool.name == name for tool in page.tools):
+                return
 
     async def _drain_all_pages(
         self,

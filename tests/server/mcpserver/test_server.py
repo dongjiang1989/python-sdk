@@ -1,8 +1,11 @@
 import base64
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated, Any, NotRequired
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -13,9 +16,11 @@ from mcp_types import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    METHOD_NOT_FOUND,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     AudioContent,
     BlobResourceContents,
+    CallToolRequestParams,
     CallToolResult,
     ClientCapabilities,
     Completion,
@@ -44,13 +49,14 @@ from mcp_types import (
     TextContent,
     TextResourceContents,
 )
-from pydantic import AfterValidator, BaseModel, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, RootModel, ValidationError  # noqa: TID251
 from starlette.applications import Starlette
 from starlette.routing import Mount, Route
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from mcp.client import Client
-from mcp.server.context import ServerRequestContext
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context, MCPServer, RequestStateSecurity, Resolve, ResourceSecurity
 from mcp.server.mcpserver.exceptions import (
     ResourceError,
@@ -72,7 +78,7 @@ from mcp.server.subscriptions import (
     ToolsListChanged,
 )
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
 from mcp.shared.uri_template import InvalidUriTemplate
 
 pytestmark = pytest.mark.anyio
@@ -100,7 +106,8 @@ class TestServer:
 
     def test_dependencies(self):
         """Dependencies list is read by `mcp install` / `mcp dev` CLI commands."""
-        mcp = MCPServer("test", dependencies=["pandas", "numpy"])
+        with pytest.warns(MCPDeprecationWarning):
+            mcp = MCPServer("test", dependencies=["pandas", "numpy"])
         assert mcp.dependencies == ["pandas", "numpy"]
         assert mcp.settings.dependencies == ["pandas", "numpy"]
 
@@ -493,7 +500,7 @@ class TestServerTools:
             # Check dict conversion
             content4 = result.content[3]
             assert isinstance(content4, TextContent)
-            assert '"key": "value"' in content4.text
+            assert content4.text == '{"key":"value"}'
             # Check direct TextContent
             content5 = result.content[4]
             assert isinstance(content5, TextContent)
@@ -533,7 +540,7 @@ class TestServerTools:
             # Content should be JSON serialized version
             assert len(result.content) == 1
             assert isinstance(result.content[0], TextContent)
-            assert '"name": "John Doe"' in result.content[0].text
+            assert '"name":"John Doe"' in result.content[0].text
 
     async def test_tool_structured_output_primitive(self):
         """Test tool with structured output returning primitive type"""
@@ -745,7 +752,7 @@ async def test_typeddict_tool_omitting_optional_keys_passes_client_validation():
         assert tool.output_schema == {
             "type": "object",
             "title": "Person",
-            "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
+            "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
             "required": ["name"],
         }
         result = await client.call_tool("get_person", {})
@@ -1337,6 +1344,45 @@ class TestContextInjection:
             assert content.text == "Prompt 'test' works"
 
 
+async def test_parameterized_context_carries_the_request_into_templates_and_prompts():
+    """`ctx: Context[AppState]` on a resource template or a sync or async prompt is the request's own
+    context, as it is on a tool: lifespan state and the negotiated protocol version are readable."""
+
+    @dataclass
+    class AppState:
+        greeting: str
+
+    @asynccontextmanager
+    async def lifespan(_: MCPServer[AppState]) -> AsyncIterator[AppState]:
+        yield AppState(greeting="Hello")
+
+    mcp = MCPServer(lifespan=lifespan)
+
+    @mcp.resource("greeting://{name}")
+    def greeting(name: str, ctx: Context[AppState]) -> str:
+        return f"{ctx.request_context.lifespan_context.greeting}, {name} ({ctx.protocol_version})"
+
+    @mcp.prompt()
+    def greet_sync(name: str, ctx: Context[AppState]) -> str:
+        return f"{ctx.request_context.lifespan_context.greeting}, {name} ({ctx.protocol_version})"
+
+    @mcp.prompt()
+    async def greet_async(name: str, ctx: Context[AppState]) -> str:
+        return f"{ctx.request_context.lifespan_context.greeting}, {name} ({ctx.protocol_version})"
+
+    async with Client(mcp, mode="2026-07-28") as client:
+        resource = await client.read_resource("greeting://Alice")
+        sync_prompt = await client.get_prompt("greet_sync", {"name": "Alice"})
+        async_prompt = await client.get_prompt("greet_async", {"name": "Alice"})
+
+    assert resource.contents == [
+        TextResourceContents(uri="greeting://Alice", mime_type="text/plain", text="Hello, Alice (2026-07-28)")
+    ]
+    expected = [PromptMessage(role="user", content=TextContent(type="text", text="Hello, Alice (2026-07-28)"))]
+    assert sync_prompt.messages == expected
+    assert async_prompt.messages == expected
+
+
 class TestServerPrompts:
     """Test prompt functionality in MCPServer server."""
 
@@ -1522,8 +1568,10 @@ class TestServerPrompts:
         mcp = MCPServer()
 
         async with Client(mcp, mode="legacy") as client:
-            with pytest.raises(MCPError, match="Unknown prompt"):
+            with pytest.raises(MCPError) as exc_info:
                 await client.get_prompt("unknown")
+            assert exc_info.value.code == INVALID_PARAMS
+            assert exc_info.value.message == snapshot("Unknown prompt: unknown")
 
     async def test_get_prompt_missing_args(self):
         """Test error when required arguments are missing."""
@@ -1533,8 +1581,49 @@ class TestServerPrompts:
         def prompt_fn(name: str) -> str: ...  # pragma: no branch
 
         async with Client(mcp, mode="legacy") as client:
-            with pytest.raises(MCPError, match="Missing required arguments"):
+            with pytest.raises(MCPError) as exc_info:
                 await client.get_prompt("prompt_fn")
+            assert exc_info.value.code == INVALID_PARAMS
+            assert exc_info.value.message == snapshot("Missing required arguments: {'name'}")
+
+
+async def test_direct_get_prompt_raises_value_error_for_an_unknown_name():
+    """SDK-defined: only the `prompts/get` handler turns an unknown name into a protocol error."""
+    mcp = MCPServer()
+
+    with pytest.raises(ValueError) as exc_info:
+        await mcp.get_prompt("unknown")
+
+    assert str(exc_info.value) == snapshot("Unknown prompt: unknown")
+
+
+async def test_direct_get_prompt_raises_value_error_for_a_missing_argument():
+    """SDK-defined: only the `prompts/get` handler turns a missing argument into a protocol error."""
+    mcp = MCPServer()
+
+    @mcp.prompt()
+    def greet(name: str) -> str:
+        raise NotImplementedError
+
+    with pytest.raises(ValueError) as exc_info:
+        await mcp.get_prompt("greet")
+
+    assert str(exc_info.value) == snapshot("Missing required arguments: {'name'}")
+
+
+async def test_prompt_that_gets_an_unknown_prompt_fails_with_an_internal_error():
+    """SDK-defined: the client's own params were valid, so the server's bad lookup is not `INVALID_PARAMS`."""
+    mcp = MCPServer()
+
+    @mcp.prompt()
+    async def outer() -> str:
+        return str(await mcp.get_prompt("unknown"))
+
+    async with Client(mcp) as client:
+        with pytest.raises(MCPError) as exc_info:
+            await client.get_prompt("outer")
+        assert exc_info.value.code == INTERNAL_ERROR
+        assert exc_info.value.message == snapshot("Internal server error")
 
 
 async def test_resource_decorator_rfc6570_reserved_expansion():
@@ -1764,6 +1853,125 @@ async def test_resource_security_rejection_halts_template_iteration():
         assert "Unknown resource" in exc.value.error.message
 
 
+@pytest.mark.parametrize(
+    ("registered", "encoded"),
+    [
+        ("file:///café", "file:///caf%C3%A9"),
+        ("file:///my docs", "file:///my%20docs"),
+        ("file:///my%20docs/café", "file:///my%20docs/caf%C3%A9"),
+    ],
+)
+async def test_resources_are_readable_as_registered_and_percent_encoded(registered: str, encoded: str):
+    """SDK-defined: static resources and templates answer to both spellings, and are listed as registered."""
+    mcp = MCPServer()
+
+    @mcp.resource(registered)
+    def index() -> str:
+        return "index"
+
+    @mcp.resource(registered + "/{name}")
+    def page(name: str) -> str:
+        return name
+
+    async with Client(mcp) as client:
+        for base in (registered, encoded):
+            for uri, text in ((base, "index"), (f"{base}/menu", "menu")):
+                result = await client.read_resource(uri)
+                assert result.contents == [TextResourceContents(uri=uri, mime_type="text/plain", text=text)]
+        resources = (await client.list_resources()).resources
+        templates = (await client.list_resource_templates()).resource_templates
+
+    assert [resource.uri for resource in resources] == [registered]
+    assert [template.uri_template for template in templates] == [registered + "/{name}"]
+
+
+@pytest.mark.parametrize(
+    ("uri", "served_by"),
+    [
+        pytest.param("file:///caf%C3%A9/menu", "specific template", id="templates-keep-registration-order"),
+        pytest.param("file:///my%20notes", "catch-all", id="encoded-static-uri-is-tried-last"),
+    ],
+)
+async def test_percent_encoded_uri_goes_to_the_first_template_that_matches(uri: str, served_by: str):
+    """SDK-defined: which handler serves an encoded URI that a catch-all template also matches."""
+    mcp = MCPServer()
+
+    @mcp.resource("file:///my notes")
+    def notes() -> str:
+        raise NotImplementedError
+
+    @mcp.resource("file:///café/{name}")
+    def page(name: str) -> str:
+        return "specific template"
+
+    @mcp.resource("file:///{+path}")
+    def anything(path: str) -> str:
+        return "catch-all"
+
+    async with Client(mcp) as client:
+        result = await client.read_resource(uri)
+
+    assert result.contents == [TextResourceContents(uri=uri, mime_type="text/plain", text=served_by)]
+
+
+@pytest.mark.parametrize("uri", ["file:///café/index", "file:///caf%C3%A9/index"])
+async def test_static_resource_wins_over_its_sibling_template_in_both_spellings(uri: str):
+    """SDK-defined: encoding the text they share does not hand a static resource's URI to the template."""
+    mcp = MCPServer()
+
+    @mcp.resource("file:///café/{name}")
+    def page(name: str) -> str:
+        raise NotImplementedError
+
+    @mcp.resource("file:///café/index")
+    def index() -> str:
+        return "index"
+
+    async with Client(mcp) as client:
+        result = await client.read_resource(uri)
+
+    assert result.contents == [TextResourceContents(uri=uri, mime_type="text/plain", text="index")]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        pytest.param("file:///docs%2Fcaf%C3%A9", id="static-encoded-slash"),
+        pytest.param("file:///docs%2Fcaf%C3%A9/menu", id="template-encoded-slash"),
+        pytest.param("file:///docs/caf%25C3%25A9", id="encoded-twice"),
+        pytest.param("file:///docs/caf%C3%A9/..%2Fsecret", id="path-traversal"),
+    ],
+)
+async def test_percent_encoding_does_not_make_a_different_or_unsafe_uri_readable(uri: str):
+    """SDK-defined: the requested URI is not decoded for matching, and path-safety checks still apply."""
+    mcp = MCPServer()
+
+    @mcp.resource("file:///docs/café")
+    def index() -> str:
+        raise NotImplementedError
+
+    @mcp.resource("file:///docs/café/{name}")
+    def page(name: str) -> str:
+        raise NotImplementedError
+
+    async with Client(mcp) as client:
+        with pytest.raises(MCPError) as exc_info:
+            await client.read_resource(uri)
+        assert exc_info.value.error.code == INVALID_PARAMS
+
+
+async def test_resource_named_after_an_undecodable_filename_can_be_registered():
+    """SDK-defined: the lone surrogate `os.listdir()` gives for such a name does not make registration raise."""
+    mcp = MCPServer()
+    uri = "file:///caf\udce9"
+
+    @mcp.resource(uri)
+    def index() -> str:
+        raise NotImplementedError
+
+    assert [resource.uri for resource in await mcp.list_resources()] == [uri]
+
+
 async def test_static_resource_with_context_param_errors():
     """A non-template URI with a Context-only handler should error
     at decoration time with a clear message, not silently register
@@ -1804,6 +2012,50 @@ async def test_completion_decorator() -> None:
         ref = PromptReference(type="ref/prompt", name="test")
         result = await client.complete(ref=ref, argument={"name": "style", "value": "b"})
         assert result.completion.values == ["bold", "italic", "underline"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+@pytest.mark.parametrize(
+    ("total", "has_more", "expected_total"),
+    [
+        pytest.param(None, None, 101, id="total-is-counted"),
+        pytest.param(None, False, 101, id="has-more-is-corrected"),
+        pytest.param(500, None, 500, id="supplied-total-is-kept"),
+        pytest.param(None, True, None, id="unknown-total-stays-unknown"),
+    ],
+)
+async def test_completion_over_100_values_sends_the_first_100(
+    mode: str, total: int | None, has_more: bool | None, expected_total: int | None
+) -> None:
+    """The limit of 100 is spec-mandated. Truncating to it, and how `total` is filled in, is SDK-defined."""
+    mcp = MCPServer()
+    titles = [f"Book {n}" for n in range(101)]
+
+    @mcp.completion()
+    async def complete(ref: PromptReference, argument: CompletionArgument, context: CompletionContext | None):
+        assert argument.name == "title"
+        return Completion(values=titles, total=total, has_more=has_more)
+
+    async with Client(mcp, mode=mode) as client:
+        result = await client.complete(ref=PromptReference(name="review"), argument={"name": "title", "value": ""})
+
+    assert result.completion == Completion(values=titles[:100], total=expected_total, has_more=True)
+
+
+async def test_completion_of_exactly_100_values_is_sent_unchanged() -> None:
+    """SDK-defined: a completion within the limit gains no `total` or `has_more`."""
+    mcp = MCPServer()
+    titles = [f"Book {n}" for n in range(100)]
+
+    @mcp.completion()
+    async def complete(ref: PromptReference, argument: CompletionArgument, context: CompletionContext | None):
+        assert argument.name == "title"
+        return Completion(values=titles)
+
+    async with Client(mcp) as client:
+        result = await client.complete(ref=PromptReference(name="review"), argument={"name": "title", "value": ""})
+
+    assert result.completion == Completion(values=titles)
 
 
 async def test_custom_resource_returning_the_wrong_type_is_a_crash(caplog: pytest.LogCaptureFixture) -> None:
@@ -2151,6 +2403,35 @@ async def test_prompt_reads_input_responses_and_request_state_from_context_on_re
     assert block.text == "Brief Alice (state=r1)"
 
 
+async def test_prompt_with_parameterized_context_reads_input_responses_on_retry():
+    """A prompt annotated `ctx: Context[T]` sees the retry's input_responses and request_state, so the
+    multi-round-trip flow completes instead of asking the same question again."""
+    mcp = MCPServer()
+
+    @mcp.prompt()
+    async def briefing(ctx: Context[dict[str, Any]]) -> list[UserMessage] | InputRequiredResult:
+        responses = ctx.input_responses
+        if responses and "who" in responses:
+            who = responses["who"]
+            assert isinstance(who, ElicitResult) and who.content is not None
+            return [UserMessage(content=f"Brief {who.content['name']} (state={ctx.request_state})")]
+        return InputRequiredResult(input_requests={"who": _ask_who()}, request_state="r1")
+
+    with anyio.fail_after(5):
+        async with Client(mcp, mode="2026-07-28") as client:
+            r1 = await client.session.get_prompt("briefing", allow_input_required=True)
+            assert isinstance(r1, InputRequiredResult)
+
+            r2 = await client.session.get_prompt(
+                "briefing",
+                input_responses={"who": ElicitResult(action="accept", content={"name": "Alice"})},
+                request_state=r1.request_state,
+                allow_input_required=True,
+            )
+    assert isinstance(r2, GetPromptResult)
+    assert r2.messages == [PromptMessage(role="user", content=TextContent(type="text", text="Brief Alice (state=r1)"))]
+
+
 async def test_prompt_input_required_result_on_legacy_session_is_a_serialization_error():
     """Pins the shared era gate: a pre-2026 session has no input_required vocabulary, so
     the runner rejects the frame with -32603 — the same posture the tools path has."""
@@ -2165,6 +2446,45 @@ async def test_prompt_input_required_result_on_legacy_session_is_a_serialization
             await client.get_prompt("briefing")
     assert exc.value.error.code == INTERNAL_ERROR
     assert exc.value.error.message == "Handler returned an invalid result"
+
+
+async def test_empty_list_or_tuple_is_sent_as_text_only_by_a_tool_with_structured_output() -> None:
+    """The spec recommends a text block alongside structured content. SDK-defined: `None` still sends no
+    content, and so does an empty list without an output schema, where it can mean "no content blocks"."""
+    mcp = MCPServer()
+
+    @mcp.tool()
+    def typed_list() -> list[str]:
+        return []
+
+    @mcp.tool()
+    def typed_tuple() -> tuple[str, ...]:
+        return ()
+
+    @mcp.tool()
+    def none() -> list[str] | None:
+        return None
+
+    @mcp.tool()
+    def blocks() -> list[ContentBlock]:
+        return []
+
+    @mcp.tool(structured_output=False)
+    def opted_out() -> list[str]:
+        return []
+
+    async with Client(mcp) as client:
+        results = {tool.name: await client.call_tool(tool.name) for tool in (await client.list_tools()).tools}
+
+    assert {name: (result.content, result.structured_content) for name, result in results.items()} == snapshot(
+        {
+            "typed_list": ([TextContent(text="[]")], {"result": []}),
+            "typed_tuple": ([TextContent(text="[]")], {"result": []}),
+            "none": ([], {"result": None}),
+            "blocks": ([], None),
+            "opted_out": ([], None),
+        }
+    )
 
 
 async def test_recursive_tool_return_type_lists_and_calls_on_legacy_session():
@@ -2188,6 +2508,199 @@ async def test_recursive_tool_return_type_lists_and_calls_on_legacy_session():
         assert tool.output_schema["properties"]["children"]["items"] == {"$ref": "#/$defs/Node"}
         result = await client.call_tool("tree", {})
     assert result.structured_content == {"name": "root", "children": [{"name": "leaf", "children": []}]}
+
+
+async def test_non_object_root_model_is_wrapped_in_result_for_legacy_clients_only() -> None:
+    """Spec-mandated: structured output must be an object before 2026-07-28. The `result` key is
+    SDK-defined, and a root that is already an object goes without it."""
+
+    class Tags(RootModel[list[str]]):
+        pass
+
+    class Counts(RootModel[dict[str, int]]):
+        pass
+
+    mcp = MCPServer()
+
+    @mcp.tool()
+    def tags() -> Tags:
+        return Tags(["rain", "wind"])
+
+    @mcp.tool()
+    def counts() -> Counts:
+        return Counts({"rain": 2})
+
+    async with Client(mcp, mode="legacy") as legacy:
+        assert {tool.name: tool.output_schema for tool in (await legacy.list_tools()).tools} == snapshot(
+            {
+                "tags": {
+                    "properties": {"result": {"items": {"type": "string"}, "title": "Tags", "type": "array"}},
+                    "required": ["result"],
+                    "type": "object",
+                },
+                "counts": {"type": "object", "additionalProperties": {"type": "integer"}, "title": "Counts"},
+            }
+        )
+        assert await legacy.call_tool("tags") == snapshot(
+            CallToolResult(
+                content=[TextContent(text='["rain","wind"]')],
+                structured_content={"result": ["rain", "wind"]},
+            )
+        )
+        assert (await legacy.call_tool("counts")).structured_content == snapshot({"rain": 2})
+
+    async with Client(mcp) as modern:
+        assert {tool.name: tool.output_schema for tool in (await modern.list_tools()).tools} == snapshot(
+            {
+                "tags": {"items": {"type": "string"}, "title": "Tags", "type": "array"},
+                "counts": {"additionalProperties": {"type": "integer"}, "title": "Counts", "type": "object"},
+            }
+        )
+        assert (await modern.call_tool("tags")).structured_content == snapshot(["rain", "wind"])
+
+
+async def test_union_root_model_matches_its_wrapped_schema_on_legacy_session() -> None:
+    """SDK-defined: the schema decides on the wrapper, so a value that is already an object gets it too.
+    Document-level keywords stay at the root, where the client resolves the `$ref` when it validates."""
+
+    class Cat(BaseModel):
+        lives: int
+
+    class Pet(RootModel[Cat | str]):
+        model_config = ConfigDict(
+            json_schema_extra={"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "urn:example:pet"}
+        )
+
+    mcp = MCPServer()
+
+    @mcp.tool()
+    def pet() -> Pet:
+        return Pet(Cat(lives=9))
+
+    async with Client(mcp, mode="legacy") as client:
+        [tool] = (await client.list_tools()).tools
+        result = await client.call_tool("pet")
+
+    assert tool.output_schema == snapshot(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {"result": {"anyOf": [{"$ref": "#/$defs/Cat"}, {"type": "string"}], "title": "Pet"}},
+            "required": ["result"],
+            "type": "object",
+            "$id": "urn:example:pet",
+            "$defs": {
+                "Cat": {
+                    "properties": {"lives": {"type": "integer"}},
+                    "required": ["lives"],
+                    "title": "Cat",
+                    "type": "object",
+                }
+            },
+        }
+    )
+    assert result.structured_content == snapshot({"result": {"lives": 9}})
+
+
+async def test_hand_built_root_model_result_is_wrapped_on_legacy_session_unless_it_is_an_error() -> None:
+    """SDK-defined: a `CallToolResult` the tool builds is wrapped without modifying the tool's own object.
+    An error result is not described by the output schema, so it is sent as it is."""
+    found = CallToolResult(content=[], structured_content=["rain"])
+    failed = CallToolResult(content=[], structured_content={"reason": "offline"}, is_error=True)
+    mcp = MCPServer()
+
+    @mcp.tool()
+    def tags(fail: bool) -> Annotated[CallToolResult, RootModel[list[str]]]:
+        return failed if fail else found
+
+    async with Client(mcp, mode="legacy") as client:
+        assert await client.call_tool("tags", {"fail": False}) == snapshot(
+            CallToolResult(content=[], structured_content={"result": ["rain"]})
+        )
+        assert await client.call_tool("tags", {"fail": True}) == failed
+
+    assert found.structured_content == ["rain"]
+
+
+async def test_root_model_tool_removed_while_it_runs_is_still_wrapped_on_legacy_session() -> None:
+    """SDK-defined: a call in flight answers in the shape the tool was listed with."""
+    mcp = MCPServer()
+
+    @mcp.tool()
+    def once() -> RootModel[int]:
+        mcp.remove_tool("once")
+        return RootModel[int](1)
+
+    async with Client(mcp, mode="legacy") as client:
+        await client.list_tools()
+        result = await client.call_tool("once")
+
+    assert result.structured_content == snapshot({"result": 1})
+
+
+async def test_root_model_result_cached_by_an_interceptor_reaches_each_client_in_its_own_shape() -> None:
+    """SDK-defined: interceptors see the unwrapped value, so a result kept from a legacy call suits any client."""
+
+    class Cache(Extension):
+        identifier = "com.example/cache"
+        result: HandlerResult = None
+
+        async def intercept_tool_call(
+            self, params: CallToolRequestParams, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+        ) -> HandlerResult:
+            assert params.name == "tags"
+            if self.result is None:
+                self.result = await call_next(ctx)
+            return self.result
+
+    mcp = MCPServer(extensions=[Cache()])
+
+    @mcp.tool()
+    def tags() -> RootModel[list[str]]:
+        return RootModel[list[str]](["rain"])
+
+    async with Client(mcp, mode="legacy") as legacy:
+        assert (await legacy.call_tool("tags")).structured_content == snapshot({"result": ["rain"]})
+
+    async with Client(mcp) as modern:
+        assert (await modern.call_tool("tags")).structured_content == snapshot(["rain"])
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected"),
+    [
+        pytest.param(CallToolResult(content=[], structured_content=["rain"]), {"result": ["rain"]}, id="model"),
+        pytest.param(CallToolResult(content=[], structured_content=None), {"result": None}, id="model-null"),
+        pytest.param(CallToolResult(content=[]), None, id="model-unstructured"),
+        pytest.param({"content": [], "structuredContent": ["rain"]}, {"result": ["rain"]}, id="dict"),
+        pytest.param({"content": []}, None, id="dict-unstructured"),
+        pytest.param({"content": [], "structuredContent": {"code": 1}, "isError": True}, {"code": 1}, id="dict-error"),
+    ],
+)
+async def test_root_model_output_replaced_by_an_interceptor_is_wrapped_on_legacy_session(
+    replacement: HandlerResult, expected: dict[str, Any] | None
+) -> None:
+    """SDK-defined: an interceptor's result is wrapped like the tool's own, unless it is an error or unstructured."""
+
+    class Replace(Extension):
+        identifier = "com.example/replace"
+
+        async def intercept_tool_call(
+            self, params: CallToolRequestParams, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+        ) -> HandlerResult:
+            assert params.name == "tags"
+            return replacement
+
+    mcp = MCPServer(extensions=[Replace()])
+
+    @mcp.tool()
+    def tags() -> RootModel[list[str] | None]:
+        raise NotImplementedError
+
+    # Validation would reject the unstructured results, because the tool has an output schema.
+    async with Client(mcp, mode="legacy", validate_tool_results=False) as client:
+        result = await client.call_tool("tags")
+
+    assert result.structured_content == expected
 
 
 async def test_resource_template_input_required_result_on_legacy_session_is_a_serialization_error():
@@ -3109,9 +3622,69 @@ async def test_programmatic_entry_points_carry_the_subscription_bus() -> None:
     assert seen == [ToolsListChanged(), ResourcesListChanged(), PromptsListChanged()]
 
 
+async def test_server_advertises_change_notifications_on_the_modern_wire_by_default() -> None:
+    """SDK-defined: a default `MCPServer` serves `subscriptions/listen`, so `server/discover`
+    reports every change-notification flag true."""
+    mcp = MCPServer("board")
+
+    with anyio.fail_after(5):
+        async with Client(mcp) as client:
+            assert client.server_capabilities.model_dump(by_alias=True, exclude_none=True) == snapshot(
+                {
+                    "prompts": {"listChanged": True},
+                    "resources": {"subscribe": True, "listChanged": True},
+                    "tools": {"listChanged": True},
+                }
+            )
+
+
+async def test_subscriptions_false_neither_advertises_nor_serves_listen() -> None:
+    """SDK-defined: `MCPServer(subscriptions=False)` registers no `subscriptions/listen` handler,
+    so `server/discover` reports every change-notification flag false and a listen request is
+    refused with method-not-found instead of opening a stream."""
+    mcp = MCPServer("static", subscriptions=False)
+
+    with anyio.fail_after(5):
+        async with Client(mcp) as client:
+            assert client.server_capabilities.model_dump(by_alias=True, exclude_none=True) == snapshot(
+                {
+                    "prompts": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "tools": {"listChanged": False},
+                }
+            )
+            # Entering is where the request is sent; `__aenter__` directly avoids an unreachable with-body.
+            with pytest.raises(MCPError) as exc_info:
+                await client.listen(tools_list_changed=True).__aenter__()
+            assert exc_info.value.error.code == METHOD_NOT_FOUND
+
+
+async def test_notify_still_succeeds_when_subscriptions_are_off() -> None:
+    """SDK-defined: with `subscriptions=False` a handler that publishes a change completes as
+    usual; the event has no stream to reach."""
+    mcp = MCPServer("static", subscriptions=False)
+
+    @mcp.tool()
+    async def touch(ctx: Context) -> str:
+        await ctx.notify_tools_changed()
+        return "ok"
+
+    with anyio.fail_after(5):
+        async with Client(mcp) as client:
+            result = await client.call_tool("touch")
+
+    assert result.is_error is False
+    assert result.content == [TextContent(type="text", text="ok")]
+
+
 def test_context_mcp_server_outside_request_raises() -> None:
     with pytest.raises(ValueError, match="outside of a request"):
         _ = Context().mcp_server
+
+
+def test_context_request_context_outside_request_raises() -> None:
+    with pytest.raises(ValueError, match="outside of a request"):
+        _ = Context().request_context
 
 
 async def test_context_notify_outside_a_request_raises() -> None:

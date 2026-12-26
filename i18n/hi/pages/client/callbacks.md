@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, e9be7a8d0eb0a456, 565890a636288ecf, 6af7e49db9129ec3, 06b0238c174186af, 90c6043be435fcb0]
+  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, 32ef568335dd95a7, 54c684b5a91db504, 6af7e49db9129ec3, 06b0238c174186af, 0abc5ea5cb7ff6b3]
   tool: 1
 ---
 # Client callbacks {#client-callbacks}
@@ -63,7 +63,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
     `Client(...)` call पर `mode="legacy"` असल में काम कर रहा है। default रूप से `Client(...)` modern
     protocol path negotiate करता है, और उस path में server-से-client requests के लिए कोई back-channel नहीं है:
     आपका callback चलने से पहले ही `ctx.elicit` fail हो जाता है। यह transport तय नहीं करता; negotiated
-    protocol तय करता है, in-memory में भी और URL पर भी। जब भी आपके client को ऐसी किसी request का जवाब देना हो,
+    protocol तय करता है। जब भी आपके client को ऐसी किसी request का जवाब देना हो,
     `mode="legacy"` तय करें; इस page के पीछे का हर test यही करता है। पूरी जानकारी **[Protocol versions](../protocol-versions.md)** में है।
 
     2026-07-28 session पर callback बेकार नहीं होता, उसे input अलग तरीके से मिलता है: जब कोई tool
@@ -74,7 +74,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
 
 आपने server को कभी नहीं बताया कि आपका client elicitation requests का जवाब दे सकता है। SDK ने बताया।
 
-जब client जुड़ता है तो वह अपनी `capabilities` घोषित करता है, जो server की capabilities का ठीक उल्टा रूप है। वह object आप नहीं लिखते। **callback register करना ही घोषणा है।**
+जब client जुड़ता है तो वह अपनी `capabilities` घोषित करता है, ठीक वैसे ही जैसे दूसरी ओर server करता है। वह object आप नहीं लिखते। **callback register करना ही घोषणा है।**
 
 | आप देते हैं | client घोषित करता है |
 | --- | --- |
@@ -83,7 +83,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
 | `list_roots_callback=` | `"roots": {"listChanged": true}` |
 | इनमें से कोई नहीं | `{}` |
 
-sampling की sub-capabilities ही एकमात्र बारीकी हैं: जब आपका sampler `tools` / `tool_choice` parameters संभालता हो, तो `sampling_callback` के साथ `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` दें। servers को `sampling.tools` घोषित दिखनी चाहिए, तभी वे इन्हें भेज सकते हैं।
+sampling की sub-capabilities होती हैं: जब आपका sampler `tools` / `tool_choice` parameters संभालता हो, तो `sampling_callback` के साथ `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` दें। servers को `sampling.tools` घोषित दिखनी चाहिए, तभी वे इन्हें भेज सकते हैं।
 
 `logging_callback` और `message_handler` इस table में नहीं हैं। वे notifications संभालते हैं, और notifications को किसी capability की ज़रूरत नहीं।
 
@@ -106,15 +106,31 @@ result.structured_content  # {'result': ['elicitation']}
 
     server की `elicitation/create` request फिर भी आपके client तक पहुँचती है, और SDK आपकी ओर से उसका
     जवाब देता है, error के साथ, क्योंकि आपने कभी कहा ही नहीं कि आप इसे संभाल सकते हैं। वह error पूरे call को
-    डुबो देता है। `call_tool` कोई `is_error` result नहीं लौटाता; वह raise करता है:
+    fail कर देता है। `call_tool` कोई `is_error` result नहीं लौटाता; वह raise करता है:
 
     ```text
     MCPError: Elicitation not supported
     ```
 
-    यह protocol error है (`-32600`, **invalid request**), tool error नहीं: model के पढ़ने और दोबारा
+    यह protocol error है (`-32600`, *invalid request*), tool error नहीं: model के पढ़ने और दोबारा
     कोशिश करने के लिए इसमें कुछ नहीं है। इसीलिए `client_features` रखना फ़ायदेमंद है: अच्छे ढंग से बना server
     पूछने से पहले जाँच लेता है।
+
+### सिर्फ़ एक elicitation mode घोषित करना {#declare-only-one-elicitation-mode}
+
+हो सकता है आपका client form तो दिखा सकता हो, लेकिन उसके पास URL खोलने का कोई तरीका न हो। यह बात `elicitation_capabilities` से बताएँ:
+
+```python title="client.py" hl_lines="5 20"
+--8<-- "docs_src/client_callbacks/tutorial005.py"
+```
+
+अब client `"elicitation": {"form": {}}` घोषित करता है। सिर्फ़ URL mode घोषित करने के लिए `form=` की जगह `url=UrlElicitationCapability()` इस्तेमाल करें।
+
+अगर server ऐसे mode में elicitation request भेजता है जो आपने घोषित नहीं किया, तो callback नहीं चलता। SDK आपकी ओर से उस request को `-32602` (*invalid params*) के साथ ठुकरा देता है:
+
+```text
+MCPError: Elicitation mode 'url' not supported
+```
 
 ## Deprecated जोड़ी {#the-deprecated-pair}
 
@@ -149,6 +165,6 @@ result.structured_content  # {'result': ['elicitation']}
 * **callback register करना ही capability घोषित करना है।** इसके बिना SDK आपकी ओर से server की request ठुकरा देता है और पूरा call `MCPError` के साथ fail हो जाता है।
 * server पूछने से पहले `ctx.session.check_client_capability(...)` से पता कर लेता है।
 * `sampling_callback` और `list_roots_callback` इसी तरह काम करते हैं लेकिन deprecated features को serve करते हैं; modern servers इनकी जगह multi-round-trip requests इस्तेमाल करते हैं।
-* `logging_callback` और `message_handler` को notifications मिलती हैं। वे कुछ घोषित नहीं करते।
+* `logging_callback` और `message_handler` को notifications मिलते हैं। वे कुछ घोषित नहीं करते।
 
-`Client(...)` का पहला argument transport object है। हर प्रकार की जानकारी **[Client transports](transports.md)** में है।
+`Client(...)` का पहला argument transport चुनता है। हर प्रकार की जानकारी **[Client transports](transports.md)** में है।

@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, c112662e61b03315, 58974ba1f489a8b4, d18adbdbb835ea73]
+  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, 1fc66522faaadc44, 58974ba1f489a8b4, ed4d17e894864056]
   tool: 1
 ---
 # Session-Gruppen {#session-groups}
@@ -69,6 +69,8 @@ Führe es erneut aus. `print(sorted(group.tools))` zeigt jetzt beide:
 
 `connect_to_server` gibt die `ClientSession` zurück, die es geöffnet hat. Behalte sie, falls du diesen Server jemals wieder loswerden willst: `await group.disconnect_from_server(session)` entfernt seine Tools, Ressourcen und Prompts aus der Gruppe.
 
+Ist ein Server nicht erreichbar, löst `connect_to_server` eine Exception aus, und der Rest der Gruppe arbeitet weiter. Damit die Gruppe auch nach einem späteren [Netzwerkfehler](index.md#network-errors) weiterarbeitet, setze `keep_open_on_network_error=True` in den `StreamableHttpParameters` dieses Servers.
+
 Hältst du bereits eine verbundene `ClientSession` (`Client.session` ist eine), übergib sie an `await group.connect_with_session(server_info, session)`, statt einen neuen Transport zu öffnen. Sie wird genauso zusammengeführt. Die Gruppe schließt nie eine Session, die sie nicht selbst geöffnet hat. `server_info` benennt den Server für die Komponenten-Präfixe; auf einer Verbindung der 2026er-Generation kann `client.server_info` `None` sein (die Identität ist optional), übergib in diesem Fall also deine eigene `Implementation(name=..., version=...)`.
 
 ## Der klassische Handshake {#the-classic-handshake}
@@ -78,7 +80,7 @@ Hältst du bereits eine verbundene `ClientSession` (`Client.session` ist eine), 
 ## Zusammenfassung {#recap}
 
 * `ClientSessionGroup` hält viele Server-Verbindungen und führt deren Tools, Ressourcen und Prompts in je ein `dict` zusammen.
-* `connect_to_server(params)` pro Server. Es nimmt Transport-Parameter entgegen, nie das Server-Objekt oder die URL, die ein `Client` entgegennimmt.
+* `connect_to_server(params)` pro Server. Es nimmt Transport-Parameter entgegen, nie die URL oder den `Transport`, die ein `Client` entgegennimmt.
 * `group.call_tool(name, arguments)` leitet den Aufruf für dich an den zuständigen Server weiter.
 * Namen müssen in der gesamten Gruppe eindeutig sein; zwei Server mit einem `search`-Tool können nicht ohne Weiteres nebeneinander bestehen.
 * `component_name_hook=` schreibt jeden registrierten Namen um. Der Dict-Schlüssel ändert sich, der Name auf der Leitung nicht.

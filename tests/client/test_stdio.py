@@ -14,21 +14,35 @@ import math
 import os
 import signal
 import sys
-from collections.abc import Callable
-from contextlib import AsyncExitStack, suppress
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
-from typing import TextIO, cast
+from types import SimpleNamespace
+from typing import Literal, TextIO, cast
 
 import anyio
 import anyio.abc
+import anyio.from_thread
 import anyio.lowlevel
+import anyio.to_thread
 import pytest
 import trio
 import trio.testing
 from anyio.streams.memory import MemoryObjectReceiveStream
-from mcp_types import CONNECTION_CLOSED, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
+from inline_snapshot import snapshot
+from mcp_types import (
+    CONNECTION_CLOSED,
+    INVALID_PARAMS,
+    PARSE_ERROR,
+    JSONRPCMessage,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
+)
 
-from mcp.client import stdio
+from mcp.client import Client, stdio
+from mcp.client._memory import InMemoryTransport
 from mcp.client._transport import ReadStream
 from mcp.client.session import ClientSession
 from mcp.client.stdio import (
@@ -41,6 +55,7 @@ from mcp.client.stdio import (
 from mcp.os.posix import utilities as posix_utilities
 from mcp.os.posix.utilities import terminate_posix_process_tree
 from mcp.os.win32.utilities import FallbackProcess
+from mcp.server import MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 
@@ -199,6 +214,9 @@ def install_fake_process(
     """
     terminated: list[FakeProcess] = []
 
+    async def fake_get_executable_command(command: str) -> str:
+        return command
+
     async def fake_spawn(
         command: str,
         args: list[str],
@@ -212,6 +230,7 @@ def install_fake_process(
         terminated.append(proc)
         proc.exit(-15)
 
+    monkeypatch.setattr(stdio, "_get_executable_command", fake_get_executable_command)
     monkeypatch.setattr(stdio, "_create_platform_compatible_process", fake_spawn)
     monkeypatch.setattr(stdio, "_terminate_process_tree", fake_terminate_tree)
     if grace_period is not None:
@@ -249,13 +268,14 @@ async def test_messages_split_and_packed_across_chunks_are_reframed(monkeypatch:
 
     with anyio.fail_after(5):
         async with stdio_client(FAKE_PARAMS) as (read_stream, _):
-            # First message split mid-bytes; its tail packed with the second, a
-            # CRLF-framed third (the SDK's own server emits \r\n on Windows; jiter
-            # treats the \r as JSON whitespace), and a partial fourth.
+            # First message split mid-bytes; its tail packed with the second and the head of a
+            # CRLF-framed third (a text-mode server emits \r\n on Windows; jiter
+            # treats the \r as JSON whitespace), whose tail comes with a partial fourth.
             wire = _line(ping)
             crlf_wire = ping2.model_dump_json(by_alias=True, exclude_unset=True).encode() + b"\r\n"
             await process.feed(wire[:7])
-            await process.feed(wire[7:] + _line(pong) + crlf_wire + b'{"jsonrpc": "2.0", "id": 99')
+            await process.feed(wire[7:] + _line(pong) + crlf_wire[:7])
+            await process.feed(crlf_wire[7:] + b'{"jsonrpc": "2.0", "id": 99')
 
             assert await _next_message(read_stream) == ping
             assert await _next_message(read_stream) == pong
@@ -313,6 +333,158 @@ async def test_invalid_json_from_the_server_surfaces_as_an_in_stream_exception(
             # The transport surfaces parse failures as the underlying validation error.
             assert isinstance(error, ValueError)
             assert await _next_message(read_stream) == ping
+
+
+@asynccontextmanager
+async def _misencoding_server(monkeypatch: pytest.MonkeyPatch, e_acute: bytes = b"\xe9") -> AsyncIterator[None]:
+    """Put a real server behind the fake process, writing U+00E9 in its replies as `e_acute` (Latin-1 by default)."""
+    server = MCPServer("misencoding")
+
+    @server.tool()
+    async def echo(text: str) -> str:
+        return text
+
+    @server.tool()
+    async def reject(text: str) -> str:
+        raise MCPError(INVALID_PARAMS, text)
+
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+    install_fake_process(monkeypatch, process)
+
+    async with InMemoryTransport(server) as (from_server, to_server):
+
+        async def answer(request: bytes) -> None:
+            await to_server.send(SessionMessage(JSONRPCRequest.model_validate_json(request)))
+            reply = await _next_message(from_server)
+            await process.feed(_line(reply).replace("\xe9".encode(), e_acute))
+
+        monkeypatch.setattr(process.stdin, "send", answer)
+        yield
+
+
+@pytest.mark.anyio
+async def test_an_undecodable_byte_in_a_result_is_replaced_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDK-defined: the call returns, with U+FFFD in place of the byte that is not UTF-8."""
+    with anyio.fail_after(5):
+        async with _misencoding_server(monkeypatch), Client(FAKE_PARAMS) as client:
+            result = await client.call_tool("echo", {"text": "caf\xe9"})
+
+    assert result.content == [TextContent(text="caf\N{REPLACEMENT CHARACTER}")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["echo", "reject"])
+async def test_an_undecodable_response_fails_only_its_own_call_when_strict(
+    monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """SDK-defined: a result or error that is not UTF-8 becomes a parse error, and the next call works."""
+    params = StdioServerParameters(command="fake-server", encoding_error_handler="strict")
+
+    with anyio.fail_after(5):
+        async with _misencoding_server(monkeypatch), Client(params) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await client.call_tool(tool, {"text": "caf\xe9"})
+            result = await client.call_tool("echo", {"text": "tea"})
+
+    assert exc_info.value.code == PARSE_ERROR
+    assert exc_info.value.message == snapshot("Server response contains undecodable text")
+    assert result.content == [TextContent(text="tea")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(rb"\ud83d", id="half-an-emoji"),
+        pytest.param(b"\x95\\", id="cp932-character-ending-in-a-backslash"),
+    ],
+)
+async def test_a_response_with_an_invalid_escape_fails_only_its_own_call(
+    monkeypatch: pytest.MonkeyPatch, written: bytes
+) -> None:
+    """SDK-defined: text that replacement cannot make parsable becomes a parse error, and the next call works."""
+    with anyio.fail_after(5):
+        async with _misencoding_server(monkeypatch, e_acute=written), Client(FAKE_PARAMS) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await client.call_tool("echo", {"text": 'a "caf\xe9 au lait"'})
+            result = await client.call_tool("echo", {"text": "tea"})
+
+    assert exc_info.value.code == PARSE_ERROR
+    assert result.content == [TextContent(text="tea")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(b"Starting caf\xe9\n", id="junk"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": 1, "method": "caf\xe9"}\n', id="request"),
+    ],
+)
+async def test_any_other_undecodable_line_surfaces_as_an_in_stream_exception_when_strict(
+    monkeypatch: pytest.MonkeyPatch, line: bytes
+) -> None:
+    """SDK-defined: the line is reported like invalid JSON, and its neighbours in the same chunk still arrive.
+
+    Fed as raw bytes because a real server cannot choose its chunk boundaries.
+    """
+    params = StdioServerParameters(command="fake-server", encoding_error_handler="strict")
+    before = JSONRPCResponse(jsonrpc="2.0", id=2, result={})
+    after = JSONRPCResponse(jsonrpc="2.0", id=3, result={})
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+    install_fake_process(monkeypatch, process)
+
+    with anyio.fail_after(5):
+        async with stdio_client(params) as (read_stream, _):
+            await process.feed(_line(before) + line + _line(after))
+
+            assert await _next_message(read_stream) == before
+            assert isinstance(await read_stream.receive(), ValueError)
+            assert await _next_message(read_stream) == after
+
+
+@pytest.mark.anyio
+async def test_a_decoder_that_cannot_continue_closes_the_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDK-defined: the waiting call fails while the server is still running, and the cause is raised on exit.
+
+    Fed as raw bytes because a real server could not read the client's UTF-16 request to answer it.
+    """
+    params = StdioServerParameters(command="fake-server", encoding="utf-16")
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+    install_fake_process(monkeypatch, process)
+    # No error handler gets the UTF-16 decoder past a missing byte order mark.
+    await process.feed(b"not utf-16\n")
+
+    with pytest.RaisesGroup(UnicodeError):
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            with anyio.fail_after(5), pytest.raises(MCPError) as exc_info:
+                await session.initialize()
+            assert exc_info.value.code == CONNECTION_CLOSED
+
+
+@pytest.mark.anyio
+async def test_unencodable_outgoing_text_raises_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDK-defined: the lenient default applies to the server's output, never to the caller's arguments."""
+    params = StdioServerParameters(command="fake-server", encoding="ascii")
+
+    with anyio.fail_after(5), pytest.RaisesGroup(UnicodeEncodeError, flatten_subgroups=True):
+        async with _misencoding_server(monkeypatch), Client(params) as client:
+            await client.call_tool("echo", {"text": "caf\xe9"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("handler", "received"), [("replace", "caf?"), ("ignore", "caf")])
+async def test_an_explicit_error_handler_also_applies_to_outgoing_text(
+    monkeypatch: pytest.MonkeyPatch, handler: Literal["replace", "ignore"], received: str
+) -> None:
+    """SDK-defined: a handler the caller chose decides what the server receives for unencodable text."""
+    params = StdioServerParameters(command="fake-server", encoding="ascii", encoding_error_handler=handler)
+
+    with anyio.fail_after(5):
+        async with _misencoding_server(monkeypatch), Client(params) as client:
+            result = await client.call_tool("echo", {"text": "caf\xe9"})
+
+    assert result.content == [TextContent(text=received)]
 
 
 @pytest.mark.anyio
@@ -436,7 +608,10 @@ def test_a_server_dying_in_the_final_poll_interval_is_not_escalated(monkeypatch:
                     process.exit(0)
 
                 # The grace wait starts when stdin closes; anchor the death there.
-                process.on_stdin_close = lambda: tg.start_soon(die_late)
+                def schedule_death() -> None:
+                    tg.start_soon(die_late)
+
+                process.on_stdin_close = schedule_death
                 # no branch: the tracer drops this nested async-with's arcs under
                 # trio's MockClock even though the body runs.
                 async with stdio_client(FAKE_PARAMS):  # pragma: no branch
@@ -566,6 +741,45 @@ async def test_a_command_that_cannot_be_execed_raises_enoent() -> None:
             pass  # pragma: no cover
 
     assert exc_info.value.errno == errno.ENOENT
+
+
+@pytest.mark.anyio
+async def test_cancellation_during_windows_command_resolution_returns_before_resolution_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling `stdio_client` does not wait for blocked Windows command resolution."""
+    resolution_started = anyio.Event()
+    resolution_release = threading.Event()
+    resolution_finished = threading.Event()
+
+    def blocking_resolver(command: str) -> str:
+        anyio.from_thread.run_sync(resolution_started.set)
+        resolution_release.wait()
+        resolution_finished.set()
+        return command
+
+    monkeypatch.setattr(stdio, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(stdio, "get_windows_executable_command", blocking_resolver)
+
+    cancel_scope = anyio.CancelScope()
+    client_stopped = anyio.Event()
+
+    async def run_client() -> None:
+        with cancel_scope:
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(stdio_client(FAKE_PARAMS))
+        client_stopped.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_client)
+            await resolution_started.wait()
+            cancel_scope.cancel()
+            try:
+                await client_stopped.wait()
+            finally:
+                resolution_release.set()
+            await anyio.to_thread.run_sync(resolution_finished.wait)
 
 
 @pytest.mark.anyio

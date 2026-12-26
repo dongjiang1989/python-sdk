@@ -56,14 +56,14 @@ That is the entire life of a prompt: listed by name, rendered on demand, dropped
 
 !!! check
     `required` is enforced before your function runs. Render `review_code` without `code` and the
-    request itself fails with a JSON-RPC error (code `-32603`):
+    request itself fails with a JSON-RPC error (code `-32602`, Invalid params):
 
     ```text
-    mcp.shared.exceptions.MCPError: Internal server error
+    mcp.shared.exceptions.MCPError: Missing required arguments: {'code'}
     ```
 
     There is no tool-style error result to hand back to a model, because no model is in the loop:
-    the call raises. The reason (`Missing required arguments: {'code'}`) lands in your server's log.
+    the call raises. You can distinguish missing required arguments from internal errors by the error code.
 
 ### Try it
 
@@ -182,6 +182,16 @@ Prompts can be added while clients are connected, for example to let a user save
 * `mcp.add_prompt(Prompt.from_function(fn, name=..., description=...))` registers a function exactly as `@mcp.prompt()` would, and `mcp.remove_prompt(name)` is the reverse. `add_prompt` keeps an existing entry of the same name rather than overwrite it, so the tool removes any old one first to make saving a replace. `prompts/list` reflects the change immediately.
 * `await ctx.notify_prompts_changed()` sends `notifications/prompts/list_changed` to every `2026-07-28` client listening on a `subscriptions/listen` stream (**[Subscriptions](../handlers/subscriptions.md)**). `await ctx.session.send_prompt_list_changed()` sends it to the calling client when that client is pre-2026 (**[Serving legacy clients](../run/legacy-clients.md)**). Call both; each does nothing when there is nobody to tell.
 * A client that receives the notification calls `prompts/list` again. In the Python `Client` that is `async with client.listen(prompts_list_changed=True) as sub:`, which yields a `PromptsListChanged` event.
+
+## Metadata for the client
+
+Your client may want to know more about a prompt, like which category to show it under. Pass that as `meta=`:
+
+```python title="server.py" hl_lines="6"
+--8<-- "docs_src/prompts/tutorial007.py"
+```
+
+The dictionary is sent as `_meta` in the prompt's `prompts/list` entry. A Python client reads it as `prompt.meta`.
 
 ## Recap
 

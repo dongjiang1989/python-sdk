@@ -5,7 +5,7 @@ instance dicts so tests can inspect them; tokens are minted from `secrets.token_
 values are unique without being predictable. The behaviour mirrors what the SDK's authorization
 handlers expect: `authorize` immediately mints a code and returns the redirect, `exchange_*`
 issue and rotate tokens, and `load_*` are simple lookups. Only the parts the auth interaction
-suite drives are implemented; methods the suite does not exercise raise `NotImplementedError`.
+suite drives are implemented.
 """
 
 import secrets
@@ -157,6 +157,7 @@ class InMemoryAuthorizationServerProvider(
             token=refresh,
             client_id=client.client_id,
             scopes=authorization_code.scopes,
+            resource=authorization_code.resource,
         )
         del self.codes[authorization_code.code]
         return OAuthToken(
@@ -183,9 +184,11 @@ class InMemoryAuthorizationServerProvider(
         if self._fail_next_refresh:
             self._fail_next_refresh = False
             raise TokenError(error="invalid_grant", error_description="refresh denied by harness")
-        access = self.mint_access_token(client_id=client.client_id, scopes=scopes)
+        access = self.mint_access_token(client_id=client.client_id, scopes=scopes, resource=refresh_token.resource)
         new_refresh = f"refresh_{secrets.token_hex(16)}"
-        self.refresh_tokens[new_refresh] = RefreshToken(token=new_refresh, client_id=client.client_id, scopes=scopes)
+        self.refresh_tokens[new_refresh] = RefreshToken(
+            token=new_refresh, client_id=client.client_id, scopes=scopes, resource=refresh_token.resource
+        )
         del self.refresh_tokens[refresh_token.token]
         return OAuthToken(
             access_token=access,
@@ -218,5 +221,5 @@ class InMemoryAuthorizationServerProvider(
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        """Not exercised by this suite; revocation is out of scope for the interaction tests."""
-        raise NotImplementedError
+        """Forget an access token, the only kind this suite revokes."""
+        del self.access_tokens[token.token]

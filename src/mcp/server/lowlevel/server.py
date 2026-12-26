@@ -4,31 +4,39 @@ This module provides a framework for creating an MCP (Model Context Protocol) se
 It allows you to easily define and handle various types of requests and notifications
 using constructor-based handler registration.
 
-Usage:
-1. Define handler functions:
-   async def my_list_tools(ctx, params):
-       return types.ListToolsResult(tools=[...])
+Define handler functions:
 
-   async def my_call_tool(ctx, params):
-       return types.CallToolResult(content=[...])
+```python
+async def my_list_tools(ctx, params):
+    return types.ListToolsResult(tools=[...])
 
-2. Create a Server instance with on_* handlers:
-   server = Server(
-       "your_server_name",
-       on_list_tools=my_list_tools,
-       on_call_tool=my_call_tool,
-   )
+async def my_call_tool(ctx, params):
+    return types.CallToolResult(content=[...])
+```
 
-3. Run the server:
-   async def main():
-       async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-           await server.run(
-               read_stream,
-               write_stream,
-               server.create_initialization_options(),
-           )
+Create a Server instance with `on_*` handlers:
 
-   asyncio.run(main())
+```python
+server = Server(
+    "your_server_name",
+    on_list_tools=my_list_tools,
+    on_call_tool=my_call_tool,
+)
+```
+
+Run the server:
+
+```python
+async def main():
+    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options(),
+        )
+
+asyncio.run(main())
+```
 
 The Server class dispatches incoming requests and notifications to registered
 handler callables by method string.
@@ -42,10 +50,11 @@ import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from functools import cached_property
-from typing import Any, Generic, overload
+from functools import cached_property, partial
+from typing import TYPE_CHECKING, Any, Generic, overload
 
 import mcp_types as types
+from mcp_types.methods import MONOLITH_NOTIFICATIONS, MONOLITH_REQUESTS
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel
 from starlette.applications import Starlette
@@ -55,6 +64,7 @@ from starlette.routing import Mount, Route
 from typing_extensions import TypeVar, deprecated
 
 from mcp.server._otel import OpenTelemetryMiddleware
+from mcp.server._results import check_method_result
 from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
 from mcp.server.auth.provider import OAuthAuthorizationServerProvider, TokenVerifier
@@ -65,23 +75,34 @@ from mcp.server.context import HandlerResult, ServerMiddleware, ServerRequestCon
 from mcp.server.models import InitializationOptions
 from mcp.server.runner import serve_dual_era_loop
 from mcp.server.streamable_http import EventStore
-from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp.server.streamable_http_manager import (
+    DEFAULT_MAX_SESSIONS,
+    DEFAULT_SESSION_IDLE_TIMEOUT,
+    StreamableHTTPASGIApp,
+    StreamableHTTPSessionManager,
+)
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, TransportSecuritySettings
 from mcp.shared._stream_protocols import ReadStream, WriteStream
 from mcp.shared.exceptions import MCPDeprecationWarning
 from mcp.shared.message import SessionMessage
+
+if TYPE_CHECKING:
+    from mcp._method import Method
 
 logger = logging.getLogger(__name__)
 
 LifespanResultT = TypeVar("LifespanResultT", default=Any)
 
 _ParamsT = TypeVar("_ParamsT", bound=BaseModel, default=BaseModel)
+_ResultT = TypeVar("_ResultT", bound=BaseModel | None, default=None)
 
 RequestHandler = Callable[[ServerRequestContext[LifespanResultT], _ParamsT], Awaitable[HandlerResult]]
 """A registered request handler: `(ctx, params) -> result`."""
 
 NotificationHandler = Callable[[ServerRequestContext[LifespanResultT], _ParamsT], Awaitable[None]]
 """A registered notification handler: `(ctx, params) -> None`."""
+
+_HandlerWrapper = Callable[[RequestHandler[Any, Any], ServerRequestContext[Any], Any], Awaitable[HandlerResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +143,43 @@ async def _ping_handler(ctx: ServerRequestContext[Any], params: types.RequestPar
 
 
 class Server(Generic[LifespanResultT]):
+    """A low-level MCP server, where you write the handler for each MCP method.
+
+    Pass the handlers as `on_*` arguments, such as `on_list_tools` and `on_call_tool`. A request
+    handler is an async function that takes `(ctx, params)` and returns the method's result.
+
+    `Server` doesn't generate schemas or validate tool arguments. Use `MCPServer` for that.
+
+    Args:
+        name: The name that identifies the server to clients.
+        version: Your server's version, which is sent to clients.
+        title: A human-readable name for clients to display.
+        description: A human-readable description of the server.
+        instructions: Guidance for the model on how to use the server.
+        website_url: The URL of the server's website.
+        icons: Icons for clients to display.
+        cache_hints: The default `ttlMs` and `cacheScope` of results, by method name.
+        lifespan: An `@asynccontextmanager` function for startup and shutdown code. Handlers get the
+            value it yields from `ctx.lifespan_context`.
+        get_tool_input_schema: Returns a tool's input schema by name, so that `Mcp-Param-*` headers
+            can be validated without calling `on_list_tools`.
+        on_list_tools: Handles `tools/list`.
+        on_call_tool: Handles `tools/call`.
+        on_list_resources: Handles `resources/list`.
+        on_list_resource_templates: Handles `resources/templates/list`.
+        on_read_resource: Handles `resources/read`.
+        on_subscribe_resource: Handles `resources/subscribe`, which only legacy clients send.
+        on_unsubscribe_resource: Handles `resources/unsubscribe`, which only legacy clients send.
+        on_subscriptions_listen: Handles `subscriptions/listen`.
+        on_list_prompts: Handles `prompts/list`.
+        on_get_prompt: Handles `prompts/get`.
+        on_completion: Handles `completion/complete`.
+        on_set_logging_level: Deprecated. Handles `logging/setLevel`.
+        on_ping: Handles `ping`, which only legacy clients send. The default returns an empty result.
+        on_roots_list_changed: Deprecated. Handles `notifications/roots/list_changed`.
+        on_progress: Deprecated. Handles `notifications/progress`.
+    """
+
     @overload
     def __init__(
         self,
@@ -138,6 +196,7 @@ class Server(Generic[LifespanResultT]):
             [Server[LifespanResultT]],
             AbstractAsyncContextManager[LifespanResultT],
         ] = lifespan,
+        get_tool_input_schema: Callable[[str], Mapping[str, Any] | None] | None = None,
         # Request handlers
         on_list_tools: Callable[
             [ServerRequestContext[LifespanResultT], types.PaginatedRequestParams | None],
@@ -221,6 +280,7 @@ class Server(Generic[LifespanResultT]):
             [Server[LifespanResultT]],
             AbstractAsyncContextManager[LifespanResultT],
         ] = lifespan,
+        get_tool_input_schema: Callable[[str], Mapping[str, Any] | None] | None = None,
         # Request handlers
         on_list_tools: Callable[
             [ServerRequestContext[LifespanResultT], types.PaginatedRequestParams | None],
@@ -313,6 +373,7 @@ class Server(Generic[LifespanResultT]):
             [Server[LifespanResultT]],
             AbstractAsyncContextManager[LifespanResultT],
         ] = lifespan,
+        get_tool_input_schema: Callable[[str], Mapping[str, Any] | None] | None = None,
         # Request handlers
         on_list_tools: Callable[
             [ServerRequestContext[LifespanResultT], types.PaginatedRequestParams | None],
@@ -420,6 +481,14 @@ class Server(Generic[LifespanResultT]):
         # after the handler returns; fields the handler set explicitly win.
         self.cache_hints: dict[str, CacheHint] = validate_cache_hints(cache_hints)
         self.lifespan = lifespan
+        self.get_tool_input_schema = get_tool_input_schema
+        """Returns a tool's input schema by name, or `None` when there is nothing to validate.
+
+        When set, `Mcp-Param-*` header validation on the 2026-07-28 Streamable HTTP
+        path calls this instead of running the `tools/list` handler. It is called
+        before middleware runs, so it is not scoped to the caller. If it raises,
+        the error is logged and the call is served unvalidated.
+        """
         self._request_handlers: dict[str, HandlerEntry[LifespanResultT]] = {}
         self._notification_handlers: dict[str, HandlerEntry[LifespanResultT]] = {}
         self._session_manager: StreamableHTTPSessionManager | None = None
@@ -431,10 +500,14 @@ class Server(Generic[LifespanResultT]):
         # installed. Drop it from this list to opt out.
         # TODO(L54): provisional - signature and semantics may change in a 2.x
         # minor release with the Context/middleware rework (covariant
-        # `Context[L]`, outbound seam).
+        # `Context[L]`).
         self.middleware: list[ServerMiddleware[LifespanResultT]] = [OpenTelemetryMiddleware()]
+        # Each entry is called as `wrapper(handler, ctx, params)` in place of the handler,
+        # outermost first. Unlike a wrapped handler, it also covers handlers that are added later.
+        self._handler_wrappers: list[_HandlerWrapper] = []
+        self._methods: dict[str, Method[Any, Any]] = {}
         # SEP-2133 extension settings advertised under `ServerCapabilities.extensions`
-        # (identifier -> settings). Higher layers (e.g. `MCPServer(extensions=...)`)
+        # (identifier -> settings). `apply_extensions` and `MCPServer(extensions=...)`
         # populate it; `get_capabilities` reads it when no explicit map is passed.
         self.extensions: dict[str, dict[str, Any]] = {}
         logger.debug("Initializing server %r", name)
@@ -504,8 +577,36 @@ class Server(Generic[LifespanResultT]):
         never `None`. Replaces any existing handler. A handler for
         `notifications/initialized` runs after the runner has marked the
         connection initialized.
+
+        On 2026-07-28, Streamable HTTP and in-process connections drop the client's notifications,
+        except those registered with `add_method`.
         """
         self._notification_handlers[method] = HandlerEntry(params_type, handler)
+
+    def add_method(
+        self,
+        method: Method[_ParamsT, _ResultT],
+        handler: Callable[[ServerRequestContext[LifespanResultT], _ParamsT], Awaitable[_ResultT]],
+    ) -> None:
+        """Register the handler for a custom request or notification. Replaces any existing handler.
+
+        The server validates the params and the result against `method`, and checks the `Mcp-Name` header
+        against its `name_param`.
+
+        Provisional: may change in a 2.x minor release.
+        """
+        if method.name in MONOLITH_REQUESTS or method.name in MONOLITH_NOTIFICATIONS:
+            raise ValueError(f"{method.name!r} is a core method; use add_request_handler or add_notification_handler")
+        if not self._methods:
+            # Outermost, so that it also checks what the other wrappers return.
+            self._handler_wrappers.insert(0, partial(check_method_result, self._methods))
+        self._methods[method.name] = method
+        handlers = self._notification_handlers if method.result_type is None else self._request_handlers
+        handlers[method.name] = HandlerEntry(method.params_type, handler)
+
+    def get_method(self, name: str) -> Method[Any, Any] | None:
+        """Return the `Method` that `add_method` registered under `name`, or `None`. Provisional."""
+        return self._methods.get(name)
 
     def get_request_handler(self, method: str) -> HandlerEntry[LifespanResultT] | None:
         """Return the registered entry for a request method, or `None`."""
@@ -540,8 +641,8 @@ class Server(Generic[LifespanResultT]):
             description=self.description,
             capabilities=self.get_capabilities(
                 notification_options or NotificationOptions(),
-                experimental_capabilities or {},
-                extensions if extensions is not None else self.extensions,
+                experimental_capabilities,
+                extensions,
             ),
             instructions=self.instructions,
             website_url=self.website_url,
@@ -689,7 +790,7 @@ class Server(Generic[LifespanResultT]):
         read_stream: ReadStream[SessionMessage | Exception],
         write_stream: WriteStream[SessionMessage],
         initialization_options: InitializationOptions,
-        # When False, exceptions are returned as messages to the client.
+        # When False, unexpected exceptions are logged and the client gets a generic error.
         # When True, exceptions are raised, which will cause the server to shut down
         # but also make tracing exceptions much easier during testing and when using
         # in-process servers.
@@ -718,10 +819,13 @@ class Server(Generic[LifespanResultT]):
         *,
         streamable_http_path: str = "/mcp",
         json_response: bool = False,
+        json_cancel_on_disconnect: bool = False,
         stateless_http: bool = False,
         event_store: EventStore | None = None,
         retry_interval: int | None = None,
         max_request_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE,
+        session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
+        max_sessions: int | None = DEFAULT_MAX_SESSIONS,
         transport_security: TransportSecuritySettings | None = None,
         host: str = "127.0.0.1",
         auth: AuthSettings | None = None,
@@ -744,9 +848,12 @@ class Server(Generic[LifespanResultT]):
             event_store=event_store,
             retry_interval=retry_interval,
             json_response=json_response,
+            json_cancel_on_disconnect=json_cancel_on_disconnect,
             stateless=stateless_http,
             security_settings=transport_security,
             max_request_body_size=max_request_body_size,
+            session_idle_timeout=session_idle_timeout,
+            max_sessions=max_sessions,
         )
         self._session_manager = session_manager
 
@@ -757,17 +864,22 @@ class Server(Generic[LifespanResultT]):
         routes: list[Route | Mount] = []
         middleware: list[Middleware] = []
         required_scopes: list[str] = []
+        scopes_supported: list[str] | None = None
 
         # Set up auth if configured
         if auth:
             required_scopes = auth.required_scopes or []
+            scopes_supported = auth.scopes_supported
 
             # Add auth middleware if token verifier is available
             if token_verifier:
                 middleware = [
                     Middleware(
                         AuthenticationMiddleware,
-                        backend=BearerAuthBackend(token_verifier),
+                        backend=BearerAuthBackend(
+                            token_verifier,
+                            resource_server_url=auth.resource_server_url if auth.validate_token_resource else None,
+                        ),
                     ),
                     Middleware(AuthContextMiddleware),
                 ]
@@ -796,7 +908,9 @@ class Server(Generic[LifespanResultT]):
             routes.append(
                 Route(
                     streamable_http_path,
-                    endpoint=RequireAuthMiddleware(streamable_http_app, required_scopes, resource_metadata_url),
+                    endpoint=RequireAuthMiddleware(
+                        streamable_http_app, required_scopes, resource_metadata_url, scopes_supported=scopes_supported
+                    ),
                 )
             )
         else:
@@ -814,7 +928,7 @@ class Server(Generic[LifespanResultT]):
                 create_protected_resource_routes(
                     resource_url=auth.resource_server_url,
                     authorization_servers=[auth.issuer_url],
-                    scopes_supported=auth.required_scopes,
+                    scopes_supported=auth.required_scopes if auth.scopes_supported is None else auth.scopes_supported,
                 )
             )
 

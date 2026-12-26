@@ -46,17 +46,33 @@ class RefreshToken(BaseModel):
     client_id: str
     scopes: list[str]
     expires_at: int | None = None
+    resource: str | None = None  # RFC 8707 resource indicator; propagate to refreshed AccessTokens
     subject: str | None = None  # resource owner; propagate to refreshed AccessTokens
 
 
 class AccessToken(BaseModel):
+    """A verified access token, as returned by `TokenVerifier.verify_token()` and `get_access_token()`."""
+
     token: str
+    """The bearer token that the client sent."""
+
     client_id: str
+    """The ID of the OAuth client that the token was issued to."""
+
     scopes: list[str]
+    """The scopes that the token grants."""
+
     expires_at: int | None = None
-    resource: str | None = None  # RFC 8707 resource indicator
-    subject: str | None = None  # RFC 7662/9068 `sub`: resource owner; unique only per issuer
-    claims: dict[str, Any] | None = None  # additional claims (e.g. `iss`, `act`)
+    """When the token expires, in seconds since the Unix epoch."""
+
+    resource: str | None = None
+    """The resource that the token was issued for (the RFC 8707 resource indicator)."""
+
+    subject: str | None = None
+    """The resource owner (`sub` in RFC 7662 and RFC 9068). It is unique only per issuer."""
+
+    claims: dict[str, Any] | None = None
+    """Additional claims, such as `iss` and `act`."""
 
 
 def principal_components(token: AccessToken) -> tuple[str, str | None, str | None]:
@@ -124,7 +140,15 @@ class TokenVerifier(Protocol):
     """Protocol for verifying bearer tokens."""
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Verify a bearer token and return access info if valid."""
+        """Verify a bearer token and return access info if valid.
+
+        Set `AccessToken.resource` to the resource the token was issued for (its RFC 8707
+        resource indicator / `aud`; for a list, the entry equal to the server's
+        `AuthSettings.resource_server_url`). With `AuthSettings.validate_token_resource` the
+        bearer middleware then refuses any token whose resource is not `resource_server_url`;
+        without it, confirming the token was issued for this server (for example by passing the
+        expected audience to your JWT library) is up to the verifier.
+        """
 
 
 # NOTE: MCPServer doesn't render any of these types in the user response, so it's
@@ -150,6 +174,9 @@ class OAuthAuthorizationServerProvider(Protocol, Generic[AuthorizationCodeT, Ref
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         """Saves client information as part of registering it.
+
+        `client_info.scope` decides which scopes the client may later request at `/authorize`, and
+        `None` allows none. To allow more or fewer scopes, change `client_info.scope` before saving.
 
         Implementors MAY raise NotImplementedError if dynamic client registration is
         disabled in ClientRegistrationOptions.

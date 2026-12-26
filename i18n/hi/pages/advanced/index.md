@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [ca6988b7503cd2d3]
+  sections: [04e68739373f6079]
   tool: 1
 ---
 # Advanced {#advanced}
@@ -14,8 +14,12 @@ layer आड़े आने लगे:
   methods।
 * **[Pagination](pagination.md)** और **[Middleware](middleware.md)**: दो चीज़ें जो आप
   **सिर्फ़** low-level `Server` पर ही कर सकते हैं।
-* **[Extensions](extensions.md)** और **[MCP Apps](apps.md)**: protocol की
-  extension surface। extension packages को server में जोड़ें, या अपना खुद का लिखें।
+* **[Header parameters](header-parameters.md)**: gateway को tool call उसके किसी एक
+  argument के आधार पर route करने दें।
+* **[extensions इस्तेमाल करना](extensions.md)**: **[MCP Apps](apps.md)**
+  और **[Skills](skills.md)** जैसे optional features चालू करें।
+* **[extension लिखना](writing-extensions.md)**: MCP में अपना खुद का feature जोड़ें।
+  **[Extension points](extension-points.md)** में उन API की सूची है जिनका इस्तेमाल extensions करते हैं।
 
 कुछ चीज़ें जिन्हें आप शायद यहाँ ढूँढें, असल में वहीं रखी गई हैं जहाँ उनका इस्तेमाल
 होता है:

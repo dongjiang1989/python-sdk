@@ -1,13 +1,13 @@
 ---
 translation:
-  sections: ['4926721070127497', c52a1de2b6b32f40, 8e792bf8c7489ec6, 627195f7159e24ef]
+  sections: [5d13c2f0ba42c0d2, c52a1de2b6b32f40, 8e792bf8c7489ec6, f18045abed4c9456]
   tool: 1
 ---
 # Test etme {#testing}
 
-Python SDK, **bellek içi aktarıma** sahip bir `Client` sınıfıyla gelir: ona sunucu nesnenizi geçirirsiniz, o da doğrudan bağlanır.
+SDK'nın `Client` sınıfı, yani bir URL'ye bağlanan ya da bir alt süreç başlatan sınıfın ta kendisi, **bellek içinde** de bağlanır: ona sunucu nesnenizi geçirin, o da sunucuyla doğrudan konuşur.
 
-Alt süreç yok. Port yok. Hiç aktarım yok. FastAPI'nin `TestClient`'ıyla aynı fikir.
+Alt süreç yok. Port yok. Ağ üzerinden giden hiçbir şey yok. FastAPI'nin `TestClient`'ıyla aynı fikir.
 
 ## Temel kullanım {#basic-usage}
 
@@ -97,15 +97,15 @@ budur: testiniz temizlenmiş mesaj yerine gerçek mesajı görür.
 
 Testlerde açık bırakın. Üretim kodunda bir anlamı yoktur.
 
-## Varsayılan olarak süreç içi {#in-process-by-default}
+## Varsayılan olarak nesilden bağımsız {#era-neutral-by-default}
 
 !!! note
     `Client(mcp)` süreç içinde bağlanır ve varsayılan olarak **nesilden bağımsızdır**: sunucuyu
-    yoklar ve uygun protokol yolunu seçer. Testiniz eski nesle özgü anlamları (örnekleme (sampling)
+    yoklar ve uygun protokol yolunu seçer. Testiniz eski nesle özgü davranışları (örnekleme (sampling)
     veya elicitation (kullanıcıdan bilgi isteme) itmesi, `message_handler`) sınıyorsa `mode="legacy"`
-    olarak sabitleyin ve orada `raise_exceptions=True`'yu kaldırın: eski nesil bir bağlantı zaten
-    hiçbir zaman temizleme yapmaz ve bayrak, hatayı testinizde değil sunucu görevinin içinde
-    yeniden fırlatır.
+    olarak sabitleyin ve orada `raise_exceptions=True`'yu kaldırın: eski nesil bir bağlantıda
+    bu bayrak, hatayı testinizde değil sunucu görevinin içinde yeniden fırlatır. Gerçek istisna
+    sunucunun log'undadır; test başarısız olduğunda pytest bu log'u yazdırır.
 
 Bu belgelerin, örneklerinin çalıştığı sözünü verebilmesinin nedeni de o tek satırdır: her örnek
 dosya SDK'nın kendi test paketinde çalıştırılır, neredeyse hepsi tam olarak bu istemci

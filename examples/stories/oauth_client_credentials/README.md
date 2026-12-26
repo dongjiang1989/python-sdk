@@ -33,8 +33,8 @@ the client and server side.
 - `client.py` `main` — opens with `async with Client(target, mode=mode) as
   client:` and that's the whole program. `target` is a transport that already
   carries the OAuth `httpx2.Auth`; the body never touches a token.
-- `client.py` `build_auth` — five lines of `ClientCredentialsOAuthProvider`
-  config is all the caller writes; the SDK does RFC 9728 PRM →
+- `client.py` `build_auth` — a few lines of `ClientCredentialsOAuthProvider`
+  config (credentials plus `issuer=`) is all the caller writes; the SDK does RFC 9728 PRM →
   RFC 8414 AS-metadata discovery and token exchange on the first 401.
 - `server.py` `token_endpoint` — the *entire* AS for this grant: validate
   HTTP-Basic `client_id:client_secret`, mint a token, return RFC 6749 JSON.
@@ -48,10 +48,9 @@ the client and server side.
 
 ## Caveats
 
-- `Client(url, auth=build_auth(http))` is the ergonomic the SDK is missing —
-  `Client(url)` has no `auth=` passthrough. Until it lands, the authed
-  `httpx2.AsyncClient` → `streamable_http_client(url, http_client=hc)` chain has
-  to be built *outside* `main` and handed in as `target`; both `run_client`
+- In your own code, pass the auth to `Client(url, auth=...)`. Here, the authed
+  `httpx2.AsyncClient` → `streamable_http_client(url, http_client=hc)` chain is
+  built *outside* `main` and handed in as `target`; both `run_client`
   (the standalone `--http` run) and the test harness do that from the
   `build_auth` export.
 - `transport_security=NO_DNS_REBIND` — DNS-rebinding protection is on by

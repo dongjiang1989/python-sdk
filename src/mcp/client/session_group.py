@@ -11,22 +11,23 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Literal, TypeAlias, overload
+from typing import Any, Literal, Self, TypeAlias, overload
 
 import anyio
 import httpx2
 import mcp_types as types
 from pydantic import BaseModel, Field
-from typing_extensions import Self
 
 import mcp
 from mcp.client.session import ElicitationFnT, ListRootsFnT, LoggingFnT, MessageHandlerFnT, SamplingFnT
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import DEFAULT_MAX_SSE_EVENT_SIZE, streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
+
+logger = logging.getLogger(__name__)
 
 
 class SseServerParameters(BaseModel):
@@ -62,6 +63,12 @@ class StreamableHttpParameters(BaseModel):
 
     # Close the client session when the transport closes.
     terminate_on_close: bool = True
+
+    # Maximum bytes in one server-sent event. None disables the limit.
+    max_sse_event_size: int | None = Field(default=DEFAULT_MAX_SSE_EVENT_SIZE, gt=0)
+
+    # Keep the session open after a network error. The call that failed raises ConnectionClosedError.
+    keep_open_on_network_error: bool = False
 
 
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
@@ -335,6 +342,8 @@ class ClientSessionGroup:
                     url=server_params.url,
                     http_client=httpx_client,
                     terminate_on_close=server_params.terminate_on_close,
+                    max_sse_event_size=server_params.max_sse_event_size,
+                    keep_open_on_network_error=server_params.keep_open_on_network_error,
                 )
                 read, write = await session_stack.enter_async_context(client)
 
@@ -362,9 +371,8 @@ class ClientSessionGroup:
             await self._exit_stack.enter_async_context(session_stack)
 
             return result.server_info, session
-        except Exception:  # pragma: no cover
-            # If anything during this setup fails, ensure the session-specific
-            # stack is closed.
+        except BaseException:
+            # Cancellation included: a failing transport cancels this task, and only raises its error once closed.
             await session_stack.aclose()
             raise
 
@@ -391,7 +399,7 @@ class ClientSessionGroup:
                 prompts_temp[name] = prompt
                 component_names.prompts.add(name)
         except MCPError as err:  # pragma: no cover
-            logging.warning(f"Could not fetch prompts: {err}")
+            logger.warning(f"Could not fetch prompts: {err}")
 
         # Query the server for its resources and aggregate to list.
         try:
@@ -401,7 +409,7 @@ class ClientSessionGroup:
                 resources_temp[name] = resource
                 component_names.resources.add(name)
         except MCPError as err:  # pragma: no cover
-            logging.warning(f"Could not fetch resources: {err}")
+            logger.warning(f"Could not fetch resources: {err}")
 
         # Query the server for its tools and aggregate to list.
         try:
@@ -412,7 +420,7 @@ class ClientSessionGroup:
                 tool_to_session_temp[name] = session
                 component_names.tools.add(name)
         except MCPError as err:  # pragma: no cover
-            logging.warning(f"Could not fetch tools: {err}")
+            logger.warning(f"Could not fetch tools: {err}")
 
         # Clean up exit stack for session if we couldn't retrieve anything
         # from the server.

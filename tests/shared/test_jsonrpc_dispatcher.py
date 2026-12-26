@@ -36,11 +36,12 @@ from mcp.server import Server, ServerRequestContext
 from mcp.shared._compat import resync_tracer
 from mcp.shared._context_streams import ContextReceiveStream, ContextSendStream
 from mcp.shared.dispatcher import CallOptions, DispatchContext, OnRequest, coerce_request_id
-from mcp.shared.exceptions import MCPError, NoBackChannelError
+from mcp.shared.exceptions import ConnectionClosedError, MCPError, NoBackChannelError
 from mcp.shared.jsonrpc_dispatcher import (  # pyright: ignore[reportPrivateUsage]
     JSONRPCDispatcher,
     PeerCancelMode,
     _OutboundPlan,
+    _Outcome,
     _Pending,
     _plan_outbound,
 )
@@ -110,8 +111,8 @@ async def test_concurrent_send_raw_requests_correlate_by_id_when_responses_arriv
 
 
 @pytest.mark.anyio
-async def test_handler_raising_exception_sends_code_zero_with_str_message():
-    """Matches the existing server's `_handle_request`: code=0, message=str(e)."""
+async def test_handler_raising_exception_sends_generic_internal_error():
+    """SDK-defined: by default an unexpected exception's text does not reach the peer."""
 
     async def server_on_request(ctx: DCtx, method: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
         raise RuntimeError("kaboom")
@@ -119,8 +120,7 @@ async def test_handler_raising_exception_sends_code_zero_with_str_message():
     async with running_pair(jsonrpc_pair, server_on_request=server_on_request) as (client, *_):
         with anyio.fail_after(5), pytest.raises(MCPError) as exc:
             await client.send_raw_request("tools/list", None)
-    assert exc.value.error.code == 0
-    assert exc.value.error.message == "kaboom"
+    assert exc.value.error == ErrorData(code=INTERNAL_ERROR, message="Internal server error")
     assert exc.value.__cause__ is None  # cause does not survive the wire
 
 
@@ -435,7 +435,7 @@ async def test_raise_handler_exceptions_true_propagates_out_of_run():
         sent = s2c_recv.receive_nowait()
         assert isinstance(sent, SessionMessage)
         assert isinstance(sent.message, JSONRPCError)
-        assert sent.message.error.code == 0
+        assert sent.message.error == ErrorData(code=0, message="propagate me")
     finally:
         for s in (c2s_send, c2s_recv, s2c_send, s2c_recv):
             s.close()
@@ -1189,7 +1189,7 @@ async def test_request_write_failure_propagates_and_leaves_no_pending_entry():
 
 @pytest.mark.anyio
 async def test_request_write_on_torn_down_transport_raises_connection_closed():
-    """A write onto a torn-down transport surfaces as MCPError(CONNECTION_CLOSED), not a raw `BrokenResourceError`."""
+    """A write onto a torn-down transport surfaces as `ConnectionClosedError`, not a raw `BrokenResourceError`."""
     c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     client: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
@@ -1199,7 +1199,7 @@ async def test_request_write_on_torn_down_transport_raises_connection_closed():
             await tg.start(client.run, on_request, on_notify)
             # Close only the peer's receive end, so run() has not observed EOF when the write fails.
             c2s_recv.close()
-            with anyio.fail_after(5), pytest.raises(MCPError) as exc:
+            with anyio.fail_after(5), pytest.raises(ConnectionClosedError) as exc:
                 await client.send_raw_request("ping", None)
             assert exc.value.error.code == CONNECTION_CLOSED
             tg.cancel_scope.cancel()
@@ -1450,25 +1450,6 @@ async def test_ctx_after_handler_return_reports_closed_and_drops_backchannel_tra
 
 
 @pytest.mark.anyio
-async def test_progress_callback_exception_is_swallowed_and_logged(caplog: pytest.LogCaptureFixture):
-    """A user progress callback raising must not crash the dispatcher."""
-
-    async def boom(progress: float, total: float | None, message: str | None) -> None:
-        raise RuntimeError("progress callback boom")
-
-    async def server_on_request(ctx: DCtx, method: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
-        await ctx.progress(0.5)
-        return {"ok": True}
-
-    opts: CallOptions = {"on_progress": boom}
-    async with running_pair(jsonrpc_pair, server_on_request=server_on_request) as (client, *_):
-        with anyio.fail_after(5):
-            result = await client.send_raw_request("t", None, opts)
-    assert result == {"ok": True}
-    assert "progress callback raised" in caplog.text
-
-
-@pytest.mark.anyio
 async def test_inline_methods_are_handled_before_next_message_is_dequeued():
     """An `inline_methods` method runs to completion before the next message is dispatched."""
     c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](32)
@@ -1501,9 +1482,46 @@ async def test_inline_methods_are_handled_before_next_message_is_dequeued():
 
 
 @pytest.mark.anyio
-async def test_send_raw_request_always_carries_meta_on_the_wire():
-    """Outbound requests always carry `params._meta` (otel injection per SEP-414); caller-supplied
-    keys are preserved and the progress token is merged in."""
+async def test_send_raw_request_omits_empty_meta_and_empty_params_on_the_wire():
+    """A request with nothing to put in `_meta` carries none, and one left with no params carries no
+    `params` member. A scripted peer serializes as the transports do (`exclude_unset=True`): a
+    handler sees `None` for both an absent and a null `params`."""
+    c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](32)
+    s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](32)
+    client: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
+    on_request, on_notify = echo_handlers(Recorder())
+    wire: list[dict[str, Any]] = []
+
+    async def peer() -> None:
+        for _ in range(3):
+            out = await c2s_recv.receive()
+            assert isinstance(out, SessionMessage)
+            assert isinstance(out.message, JSONRPCRequest)
+            wire.append(json.loads(out.message.model_dump_json(by_alias=True, exclude_unset=True)))
+            await s2c_send.send(SessionMessage(message=JSONRPCResponse(jsonrpc="2.0", id=out.message.id, result={})))
+
+    try:
+        async with anyio.create_task_group() as tg:
+            await tg.start(client.run, on_request, on_notify)
+            tg.start_soon(peer)
+            with anyio.fail_after(5):
+                await client.send_raw_request("ping", None)
+                await client.send_raw_request("tools/list", {"_meta": {}})
+                await client.send_raw_request("tools/call", {"name": "t"})
+            tg.cancel_scope.cancel()
+    finally:
+        for s in (c2s_send, c2s_recv, s2c_send, s2c_recv):
+            s.close()
+    assert wire == [
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "t"}},
+    ]
+
+
+@pytest.mark.anyio
+async def test_send_raw_request_merges_progress_token_into_caller_meta():
+    """Caller-supplied `_meta` keys are preserved and the progress token is merged in."""
     seen: list[Mapping[str, Any] | None] = []
 
     async def server_on_request(ctx: DCtx, method: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1516,15 +1534,12 @@ async def test_send_raw_request_always_carries_meta_on_the_wire():
     opts: CallOptions = {"on_progress": noop_progress}
     async with running_pair(jsonrpc_pair, server_on_request=server_on_request) as (client, *_):
         with anyio.fail_after(5):
-            await client.send_raw_request("a", None)
             await client.send_raw_request("b", {"x": 1, "_meta": {"k": "v"}}, opts)
     # `_meta` contents depend on the active otel tracer, so pin only what sits beyond the W3C keys.
     w3c = {"traceparent", "tracestate"}
-    assert seen[0] is not None and seen[0].keys() == {"_meta"}
-    assert set(seen[0]["_meta"].keys()) <= w3c
-    assert seen[1] is not None and seen[1]["x"] == 1
-    assert set(seen[1]["_meta"].keys()) - w3c == {"k", "progressToken"}
-    assert seen[1]["_meta"]["k"] == "v"
+    assert seen[0] is not None and seen[0]["x"] == 1
+    assert set(seen[0]["_meta"].keys()) - w3c == {"k", "progressToken"}
+    assert seen[0]["_meta"]["k"] == "v"
 
 
 @pytest.mark.anyio
@@ -1554,7 +1569,7 @@ async def test_send_raw_request_before_run_raises_runtimeerror():
 
 @pytest.mark.anyio
 async def test_send_raw_request_after_connection_close_raises_connection_closed():
-    """Sending after run() saw EOF raises MCPError(CONNECTION_CLOSED) — the same contract
+    """Sending after run() saw EOF raises `ConnectionClosedError` — the same contract
     in-flight waiters get — not RuntimeError (SDK-defined)."""
     c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
@@ -1564,7 +1579,7 @@ async def test_send_raw_request_after_connection_close_raises_connection_closed(
         s2c_send.close()  # peer drops: run() sees immediate EOF and returns
         with anyio.fail_after(5):
             await client.run(on_request, on_notify)
-        with pytest.raises(MCPError) as exc:
+        with pytest.raises(ConnectionClosedError) as exc:
             await client.send_raw_request("ping", None)
         assert exc.value.error.code == CONNECTION_CLOSED
     finally:
@@ -1826,7 +1841,7 @@ def test_resolve_pending_drops_outcome_when_waiter_stream_already_closed():
     c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     d: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
-    send, recv = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+    send, recv = anyio.create_memory_object_stream[_Outcome](1)
     d._pending[1] = _Pending(send=send, receive=recv)  # pyright: ignore[reportPrivateUsage]
     recv.close()  # waiter gone - send_nowait will raise BrokenResourceError
     d._resolve_pending(1, {"late": True})  # pyright: ignore[reportPrivateUsage]
@@ -1839,7 +1854,7 @@ def test_fan_out_closed_drops_signal_when_waiter_already_has_outcome():
     c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     d: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
-    send, recv = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+    send, recv = anyio.create_memory_object_stream[_Outcome](1)
     d._pending[1] = _Pending(send=send, receive=recv)  # pyright: ignore[reportPrivateUsage]
     send.send_nowait({"real": "result"})
     d._fan_out_closed()  # pyright: ignore[reportPrivateUsage]
@@ -2181,6 +2196,7 @@ async def test_progress_with_bool_token_or_bool_progress_does_not_fire_callback(
     client: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
     on_request, on_notify = echo_handlers(Recorder())
     seen: list[float] = []
+    seen_totals: list[float | None] = []
     try:
         async with anyio.create_task_group() as tg:
             await tg.start(client.run, on_request, on_notify)
@@ -2194,7 +2210,57 @@ async def test_progress_with_bool_token_or_bool_progress_does_not_fire_callback(
                     for params in (
                         {"progressToken": True, "progress": 0.1},  # bool token
                         {"progressToken": rid, "progress": True},  # bool progress
-                        {"progressToken": rid, "progress": 0.5},  # valid
+                        {"progressToken": rid, "progress": 0.5, "total": True},  # valid progress, bool total -> None
+                    ):
+                        await s2c_send.send(
+                            SessionMessage(
+                                message=JSONRPCNotification(
+                                    jsonrpc="2.0", method="notifications/progress", params=params
+                                )
+                            )
+                        )
+                    await s2c_send.send(
+                        SessionMessage(message=JSONRPCResponse(jsonrpc="2.0", id=rid, result={"ok": True}))
+                    )
+
+                async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+                    seen.append(progress)
+                    seen_totals.append(total)
+
+                tg.start_soon(respond_with_malformed_then_valid_progress)
+                result = await client.send_raw_request("ping", None, {"on_progress": on_progress})
+                assert result == {"ok": True}
+            tg.cancel_scope.cancel()
+    finally:
+        for s in (c2s_send, c2s_recv, s2c_send, s2c_recv):
+            s.close()
+    assert seen == [0.5]  # only the well-formed progress fired the callback
+    assert seen_totals == [None]  # bool total is treated as absent, not 1.0
+
+
+@pytest.mark.anyio
+async def test_progress_with_oversized_int_is_ignored_without_closing_session():
+    """Oversized integer `progress` or `total` values that overflow `float` are dropped without breaking the loop."""
+    c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](32)
+    s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](32)
+    client: JSONRPCDispatcher[TransportContext] = JSONRPCDispatcher(s2c_recv, c2s_send)
+    on_request, on_notify = echo_handlers(Recorder())
+    seen: list[float] = []
+
+    try:
+        async with anyio.create_task_group() as tg:
+            await tg.start(client.run, on_request, on_notify)
+            with anyio.fail_after(5):
+
+                async def respond_with_overflow_then_valid_progress() -> None:
+                    out = await c2s_recv.receive()
+                    assert isinstance(out, SessionMessage)
+                    assert isinstance(out.message, JSONRPCRequest)
+                    rid = out.message.id
+                    for params in (
+                        {"progressToken": rid, "progress": 10**400},
+                        {"progressToken": rid, "progress": 0.2, "total": 10**400},
+                        {"progressToken": rid, "progress": 0.5},
                     ):
                         await s2c_send.send(
                             SessionMessage(
@@ -2210,14 +2276,14 @@ async def test_progress_with_bool_token_or_bool_progress_does_not_fire_callback(
                 async def on_progress(progress: float, total: float | None, message: str | None) -> None:
                     seen.append(progress)
 
-                tg.start_soon(respond_with_malformed_then_valid_progress)
+                tg.start_soon(respond_with_overflow_then_valid_progress)
                 result = await client.send_raw_request("ping", None, {"on_progress": on_progress})
                 assert result == {"ok": True}
             tg.cancel_scope.cancel()
     finally:
         for s in (c2s_send, c2s_recv, s2c_send, s2c_recv):
             s.close()
-    assert seen == [0.5]  # only the well-formed progress fired the callback
+    assert seen == [0.5]
 
 
 @pytest.mark.anyio

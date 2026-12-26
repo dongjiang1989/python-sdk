@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [ca6988b7503cd2d3]
+  sections: [04e68739373f6079]
   tool: 1
 ---
 # Avanzado {#advanced}
@@ -14,8 +14,12 @@ te estorba:
   personalizados propios.
 * **[Paginación](pagination.md)** y **[Middleware](middleware.md)**: dos cosas que
   *solo* puedes hacer en el `Server` de bajo nivel.
-* **[Extensiones](extensions.md)** y **[MCP Apps](apps.md)**: la superficie de
-  extensión del protocolo. Compón paquetes de extensión en un servidor o escribe los tuyos.
+* **[Parámetros de cabecera](header-parameters.md)**: permiten que un gateway enrute una llamada a una
+  herramienta según uno de sus argumentos.
+* **[Usar extensiones](extensions.md)**: activa funcionalidades opcionales como **[MCP Apps](apps.md)**
+  y **[Skills](skills.md)**.
+* **[Escribir una extensión](writing-extensions.md)**: añade tu propia funcionalidad a MCP.
+  **[Puntos de extensión](extension-points.md)** enumera las API que usan las extensiones.
 
 Algunas cosas que sería razonable buscar aquí viven, en cambio, donde realmente las
 usarías:

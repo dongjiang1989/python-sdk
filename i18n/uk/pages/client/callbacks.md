@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, e9be7a8d0eb0a456, 565890a636288ecf, 6af7e49db9129ec3, 06b0238c174186af, 90c6043be435fcb0]
+  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, 32ef568335dd95a7, 54c684b5a91db504, 6af7e49db9129ec3, 06b0238c174186af, 0abc5ea5cb7ff6b3]
   tool: 1
 ---
 # Колбеки клієнта {#client-callbacks}
@@ -63,7 +63,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
     `mode="legacy"` у виклику `Client(...)` стоїть не просто так. За замовчуванням `Client(...)` узгоджує сучасний
     шлях протоколу, а на ньому немає зворотного каналу (back-channel) для запитів від сервера до клієнта: `ctx.elicit`
     завершується помилкою ще до того, як запуститься колбек. Вирішує це не транспорт, а узгоджений
-    протокол — однаково і в пам'яті, і за URL. Фіксуйте `mode="legacy"` щоразу, коли клієнт має
+    протокол. Фіксуйте `mode="legacy"` щоразу, коли клієнт має
     відповідати на такий запит; так робить кожен тест за цією сторінкою. Докладніше — на сторінці **[Версії протоколу](../protocol-versions.md)**.
 
     У сесії 2026-07-28 колбек не зникає, він просто отримує дані інакше: коли інструмент повертає
@@ -83,7 +83,7 @@ result.content  # [TextContent(type='text', text='Card issued to Ada Lovelace.')
 | `list_roots_callback=` | `"roots": {"listChanged": true}` |
 | жодного з них | `{}` |
 
-Єдине уточнення — підможливості семплювання: передавайте `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` разом із `sampling_callback`, якщо ваш семплер обробляє параметри `tools` / `tool_choice`. Сервери мають побачити оголошену `sampling.tools`, перш ніж надсилати їх.
+Семплювання має підможливості: передавайте `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` разом із `sampling_callback`, якщо ваш семплер обробляє параметри `tools` / `tool_choice`. Сервери мають побачити оголошену `sampling.tools`, перш ніж надсилати їх.
 
 `logging_callback` і `message_handler` у таблиці немає. Вони обробляють сповіщення, а сповіщенням можливість не потрібна.
 
@@ -105,7 +105,7 @@ result.structured_content  # {'result': ['elicitation']}
     Тепер зробіть неправильно: під'єднайтеся **без** `elicitation_callback` і все одно викличте `issue_card`.
 
     Запит сервера `elicitation/create` все одно доходить до клієнта, і SDK відповідає на нього за
-    вас — помилкою, бо ви ніде не сказали, що можете його обробити. Ця помилка топить весь виклик.
+    вас — помилкою, бо ви ніде не сказали, що можете його обробити. Ця помилка зриває весь виклик.
     `call_tool` не повертає результат із `is_error`; він викидає виняток:
 
     ```text
@@ -115,6 +115,22 @@ result.structured_content  # {'result': ['elicitation']}
     Це помилка протоколу (`-32600`, *invalid request*), а не помилка інструмента: моделі тут нічого
     прочитати й повторити. Саме тому `client_features` варто мати: чемний сервер
     перевіряє, перш ніж питати.
+
+### Оголошення лише одного режиму еліцитації {#declare-only-one-elicitation-mode}
+
+Буває, що клієнт уміє показати форму, але не може відкрити URL. Зазначте це в параметрі `elicitation_capabilities`:
+
+```python title="client.py" hl_lines="5 20"
+--8<-- "docs_src/client_callbacks/tutorial005.py"
+```
+
+Тепер клієнт оголошує `"elicitation": {"form": {}}`. Щоб оголосити лише режим URL, передайте `url=UrlElicitationCapability()` замість `form=`.
+
+Якщо сервер надсилає запит еліцитації в режимі, якого ви не оголосили, колбек не запускається. SDK відхиляє запит за вас із кодом `-32602` (*invalid params*):
+
+```text
+MCPError: Elicitation mode 'url' not supported
+```
 
 ## Застаріла пара {#the-deprecated-pair}
 
@@ -151,4 +167,4 @@ result.structured_content  # {'result': ['elicitation']}
 * `sampling_callback` і `list_roots_callback` працюють так само, але обслуговують застарілі можливості; сучасні сервери натомість використовують багатораундові запити.
 * `logging_callback` і `message_handler` отримують сповіщення. Вони нічого не оголошують.
 
-Перший аргумент `Client(...)` — об'єкт транспорту. Усі його різновиди описано на сторінці **[Транспорти клієнта](transports.md)**.
+Перший аргумент `Client(...)` визначає транспорт. Усі його різновиди описано на сторінці **[Транспорти клієнта](transports.md)**.

@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [ca6988b7503cd2d3]
+  sections: [04e68739373f6079]
   tool: 1
 ---
 # Für Fortgeschrittene {#advanced}
@@ -14,8 +14,12 @@ von `MCPServer` im Weg ist:
   eigene JSON-RPC-Methoden.
 * **[Paginierung](pagination.md)** und **[Middleware](middleware.md)**: zwei Dinge, die
   *nur* auf dem Low-Level-`Server` gehen.
-* **[Erweiterungen](extensions.md)** und **[MCP Apps](apps.md)**: die
-  Erweiterungsfläche des Protokolls. Kombiniere Erweiterungspakete zu einem Server oder schreibe deine eigenen.
+* **[Header-Parameter](header-parameters.md)**: lassen ein Gateway einen Tool-Aufruf anhand
+  eines seiner Argumente routen.
+* **[Erweiterungen verwenden](extensions.md)**: Aktiviere optionale Features wie **[MCP Apps](apps.md)**
+  und **[Skills](skills.md)**.
+* **[Eine Erweiterung schreiben](writing-extensions.md)**: Ergänze MCP um dein eigenes Feature.
+  Unter **[Erweiterungspunkte](extension-points.md)** stehen die APIs, auf die Erweiterungen zugreifen.
 
 Einiges, was du mit gutem Grund hier suchen könntest, steht stattdessen dort, wo du es
 tatsächlich einsetzt:

@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [ca6988b7503cd2d3]
+  sections: [04e68739373f6079]
   tool: 1
 ---
 # Avancé {#advanced}
@@ -14,8 +14,12 @@ de `MCPServer` vous gêne :
   méthodes JSON-RPC personnalisées.
 * **[Pagination](pagination.md)** et **[Middleware](middleware.md)** : deux choses que vous
   ne pouvez faire *que* sur le `Server` de bas niveau.
-* **[Extensions](extensions.md)** et **[MCP Apps](apps.md)** : la surface d’extension
-  du protocole. Combinez des paquets d’extension dans un serveur, ou écrivez les vôtres.
+* **[Paramètres d’en-tête](header-parameters.md)** : permettent à une passerelle de router un appel d’outil
+  selon l’un de ses arguments.
+* **[Utiliser des extensions](extensions.md)** : activez des fonctionnalités facultatives comme **[MCP Apps](apps.md)**
+  et **[Skills](skills.md)**.
+* **[Écrire une extension](writing-extensions.md)** : ajoutez votre propre fonctionnalité à MCP.
+  La page **[Points d’extension](extension-points.md)** répertorie les API qu’utilisent les extensions.
 
 Quelques éléments que vous pourriez légitimement chercher ici se trouvent plutôt là où vous
 les utilisez réellement :

@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [28221886b198784f, f88ea1f1614f3a1d, ce926d686730b6d0, 3be24f8ad8bb5ab9, 3fad24032b2224ff, f25a7f860e579ecb, e758745df6fb7b0a]
+  sections: [28221886b198784f, 5d818b225df03626, 2e76f5cb9df15042, ce926d686730b6d0, 3be24f8ad8bb5ab9, aaf489e944ecf5d1, f25a7f860e579ecb, 697b01d95080880d]
   tool: 1
 ---
 # 部署與擴展 {#deploy-scale}
@@ -26,9 +26,12 @@ translation:
 --8<-- "docs_src/deploy/tutorial001.py"
 ```
 
-* `allowed_hosts` 的項目是精確比對的字串：`"mcp.example.com"` 比對不帶連接埠的 `Host` 標頭，`"mcp.example.com:*"` 比對任何連接埠。兩個都列上。
+* `allowed_hosts` 的項目必須完全相符，但不區分大小寫：`"mcp.example.com"` 比對不帶連接埠的 `Host` 標頭，`"mcp.example.com:*"` 比對任何連接埠。兩個都列上。
 * `allowed_origins` 只對瀏覽器有意義，因為其他東西都不會送 `Origin`。它是 **[加入現有應用程式](asgi.md)** 裡 CORS 設定在伺服器端的對應。
-* 在已經掌控 `Host` 標頭的反向代理後面，把檢查關掉才是誠實的設定：`TransportSecuritySettings(enable_dns_rebinding_protection=False)`。
+* 瀏覽器擴充功能的來源可能每次安裝都不一樣，所以 `allowed_origins` 也接受整個 scheme：`"moz-extension://*"` 會允許所有 Firefox 擴充功能。這種寫法不適用於 `http` 或 `https`。網站的來源要逐一列出，例如 `"https://app.example.com"`。
+* 在已經掌控 `Host` 標頭的反向代理後面，就關掉這項檢查：把 `allowed_hosts=` 換成 `validate_host=False`。`Origin` 仍然會檢查。
+* `validate_origin=False` 只會關掉 `Origin` 檢查。規格要求伺服器驗證 `Origin`，所以關掉之後就必須自己驗證。否則，只要伺服器的 CORS 設定寬鬆又沒有身分驗證，任何網站都能呼叫它的工具。
+* 如果已經有別的機制在檢查這兩個標頭，可以用 `enable_dns_rebinding_protection=False` 把兩項檢查都關掉。
 * 傳入非 localhost 的 `host=`（例如 `host="mcp.example.com"`）**不會**把那個主機名稱加入允許清單。它只是讓 localhost 預設值不再啟動防護，結果是每個 Host 和 Origin 都照單全收。想表達什麼，就用 `transport_security=` 明說。
 
 !!! check
@@ -41,6 +44,22 @@ translation:
     ```
 
     在用戶端找不到這幾個字。`421` 是純文字的 HTTP 回應，不是 JSON-RPC 錯誤，所以 MCP 用戶端只會引發一個籠統的傳輸錯誤；它不喜歡的主機名稱只會出現在**伺服器**的記錄裡，就一則警告。剛部署好卻拒絕所有連線的伺服器，在證明是別的原因之前，就是 Host 允許清單的問題。**[疑難排解](../troubleshooting.md)** 也從這裡開始。
+
+## 在終止 TLS 的代理後面 {#behind-a-tls-terminating-proxy}
+
+如果 TLS 在代理（ingress、負載平衡器、Caddy、nginx）就結束，uvicorn 在它後面提供純 HTTP，就告訴 uvicorn 信任代理的 `X-Forwarded-*` 標頭：
+
+```console
+uvicorn server:app --proxy-headers --forwarded-allow-ips='<proxy address>'
+```
+
+不這麼做的話，應用程式會以為自己是透過 `http://` 提供服務，它發出的任何重新導向（常見的是 `/mcp` → `/mcp/`）都會指向 `http://…`。Python 用戶端拒絕從 HTTPS 端點跟到純 HTTP，而且會明說：
+
+```text
+MCPError: Redirect to http://mcp.example.com/mcp/ not followed: it would downgrade this HTTPS endpoint to plain HTTP.
+```
+
+用戶端的權宜之計是設定伺服器實際提供服務的精確 URL（`https://mcp.example.com/mcp/`，含結尾斜線），讓重新導向根本不發生。正解是上面那個旗標。`FORWARDED_ALLOW_IPS` 是環境變數的寫法；`*` 會信任每一跳，只有在除了代理之外沒有東西碰得到 uvicorn 時才正確。
 
 ## Worker，以及誰需要黏性 {#workers-and-who-has-to-be-sticky}
 
@@ -141,6 +160,7 @@ python -c "import secrets; print(secrets.token_hex(32))"
 * 跨真正的處理程序時，**SDK 沒有附任何幫得上忙的 bus。**`SubscriptionBus` 是一個只有兩個方法的 `Protocol`（`publish` 和 `subscribe`），由你在自己的 pub/sub 後端（Redis、NATS，或你已經在跑的任何東西）上實作，再以 `MCPServer(subscriptions=...)` 傳入。草稿與契約請見 **[訂閱](../handlers/subscriptions.md#scaling-past-one-process)**。
 * bus 載的是四種小型的有型別事件，從來不是 JSON-RPC。確認、過濾和串流生命週期都留在 SDK 裡，所以你的 bus 不可能破壞協定；它只能在處理程序之間搬運事件。
 * 串流**不能**續傳，事件也**不會**重播。失去一個副本就丟掉它的串流；用戶端會重新 listen、重新抓取。沒有要共用的事件儲存區，也沒有別的要設定。這是唯一一個向外擴展真的只是「多幾台一樣的」的地方。
+* 不需要變更通知的伺服器可以略過 bus：**[把通知關掉](../handlers/subscriptions.md#turning-it-off)**。
 
 ## SDK 不提供的東西 {#what-the-sdk-does-not-give-you}
 
@@ -154,6 +174,7 @@ python -c "import secrets; print(secrets.token_hex(32))"
 ## 重點回顧 {#recap}
 
 * 預設情況下，這個應用程式只回應送往 localhost 的請求。`transport_security=TransportSecuritySettings(allowed_hosts=[...], allowed_origins=[...])` 是上線的關卡：在傳入它之前，真正主機名稱後面的每個請求都是 `421`，原因只在伺服器記錄裡。
+* 在終止 TLS 的代理後面，用 `--proxy-headers --forwarded-allow-ips=...` 執行 uvicorn，否則它的重新導向會指向 `http://`，用戶端會拒絕跟隨。
 * 在 2026-07-28 上沒有工作階段，負載平衡器也沒有東西可黏。`stateless_http=True` 是只給舊版用的開關，因為現代請求在那個旗標被讀到之前就已經分流並回應了。
 * 預設的 `requestState` 金鑰是 `os.urandom(32)`，每個處理程序各自鑄造。送到不同 worker 的多輪往返重試會以 `-32602`「Invalid or expired requestState」失敗。
 * 解法是 `RequestStateSecurity(keys=[...])` **加上**每個執行個體相同的伺服器名稱。名稱是權杖預設的 audience 宣告。相同的金鑰，相同的名稱。

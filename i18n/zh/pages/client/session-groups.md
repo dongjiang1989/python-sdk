@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, c112662e61b03315, 58974ba1f489a8b4, d18adbdbb835ea73]
+  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, 1fc66522faaadc44, 58974ba1f489a8b4, ed4d17e894864056]
   tool: 1
 ---
 # 会话组 {#session-groups}
@@ -67,6 +67,8 @@ translation:
 
 `connect_to_server` 返回它打开的 `ClientSession`。如果以后想移除这个服务器，就保留它：`await group.disconnect_from_server(session)` 会把它的工具、资源和提示词从组中移除。
 
+如果某个服务器连不上，`connect_to_server` 会抛出异常，组的其余部分照常工作。要让组在之后出现[网络错误](index.md#network-errors)时也能继续工作，就在该服务器的 `StreamableHttpParameters` 上设置 `keep_open_on_network_error=True`。
+
 如果手上已经有一个已连接的 `ClientSession`（`Client.session` 就是一个），把它交给 `await group.connect_with_session(server_info, session)`，而不用打开新的传输。聚合方式相同。组永远不会关闭不是它自己打开的会话。`server_info` 为组件前缀提供服务器名称；在 2026 年代的连接上，`client.server_info` 可能是 `None`（身份是可选的），这种情况下传入你自己的 `Implementation(name=..., version=...)`。
 
 ## 经典握手 {#the-classic-handshake}
@@ -76,7 +78,7 @@ translation:
 ## 回顾 {#recap}
 
 * `ClientSessionGroup` 持有多条服务器连接，并把它们的工具、资源和提示词各自合并成一个 `dict`。
-* 每个服务器调用一次 `connect_to_server(params)`。它接受传输参数，从不接受 `Client` 所接受的服务器对象或 URL。
+* 每个服务器调用一次 `connect_to_server(params)`。它接受的是传输参数，从不接受 `Client` 所接受的 URL 或 `Transport`。
 * `group.call_tool(name, arguments)` 替你路由到拥有该工具的服务器。
 * 名称必须在整个组内唯一；两个都有 `search` 工具的服务器无法直接共存。
 * `component_name_hook=` 改写每个注册的名称。改变的是 dict 的键，线路上的名称不变。

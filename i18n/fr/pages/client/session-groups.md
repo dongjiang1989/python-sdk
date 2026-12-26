@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, c112662e61b03315, 58974ba1f489a8b4, d18adbdbb835ea73]
+  sections: [09c857a25a9dc37a, 43bc6a76a243a50e, 0a716022a88768df, 4b7f78042bfcfff7, 1fc66522faaadc44, 58974ba1f489a8b4, ed4d17e894864056]
   tool: 1
 ---
 # Groupes de sessions {#session-groups}
@@ -69,6 +69,8 @@ Relancez-le. `print(sorted(group.tools))` affiche maintenant les deux :
 
 `connect_to_server` renvoie la `ClientSession` qu’il a ouverte. Conservez-la si vous voulez un jour vous séparer de ce serveur : `await group.disconnect_from_server(session)` retire ses outils, ressources et prompts du groupe.
 
+Si un serveur est injoignable, `connect_to_server` lève une exception et le reste du groupe continue de fonctionner. Pour que le groupe reste opérationnel après une [erreur réseau](index.md#network-errors) ultérieure, définissez `keep_open_on_network_error=True` dans l’objet `StreamableHttpParameters` de ce serveur.
+
 Si vous détenez déjà une `ClientSession` connectée (`Client.session` en est une), passez-la à `await group.connect_with_session(server_info, session)` au lieu d’ouvrir un nouveau transport. Elle est agrégée de la même façon. Le groupe ne ferme jamais une session qu’il n’a pas ouverte. `server_info` nomme le serveur pour les préfixes de composants ; sur une connexion de génération 2026, `client.server_info` peut valoir `None` (l’identité est facultative), passez donc votre propre `Implementation(name=..., version=...)` dans ce cas.
 
 ## La poignée de main classique {#the-classic-handshake}
@@ -78,7 +80,7 @@ Si vous détenez déjà une `ClientSession` connectée (`Client.session` en est 
 ## Récapitulatif {#recap}
 
 * `ClientSessionGroup` détient de nombreuses connexions serveur et fusionne leurs outils, ressources et prompts en un `dict` chacun.
-* `connect_to_server(params)` par serveur. Il prend des paramètres de transport, jamais l’objet serveur ni l’URL que prend un `Client`.
+* `connect_to_server(params)` par serveur. Il prend des paramètres de transport, jamais l’URL ni le `Transport` que prend un `Client`.
 * `group.call_tool(name, arguments)` achemine l’appel vers le serveur propriétaire à votre place.
 * Les noms doivent être uniques dans tout le groupe ; deux serveurs dotés d’un outil `search` ne peuvent pas coexister tels quels.
 * `component_name_hook=` réécrit chaque nom enregistré. La clé du dict change, pas le nom sur la liaison.

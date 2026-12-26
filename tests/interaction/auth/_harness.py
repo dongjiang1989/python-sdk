@@ -180,8 +180,11 @@ class HeadlessOAuth:
 def auth_settings(
     *,
     required_scopes: Sequence[str] = ("mcp",),
+    scopes_supported: list[str] | None = None,
     valid_scopes: Sequence[str] | None = None,
     identity_assertion_enabled: bool = False,
+    validate_token_resource: bool = False,
+    revocation_enabled: bool = False,
 ) -> AuthSettings:
     """Build `AuthSettings` for the co-hosted authorization + resource server.
 
@@ -189,12 +192,13 @@ def auth_settings(
     accepts in lieu of HTTPS. Dynamic client registration is enabled. `valid_scopes` defaults
     to `required_scopes` so a client requesting exactly those passes registration scope
     validation; tests pass a wider set when they need the protected-resource metadata's
-    `scopes_supported` (which mirrors `required_scopes`) to differ from what the client may
+    `scopes_supported` (which defaults to `required_scopes`) to differ from what the client may
     register or when AS metadata should advertise additional scopes such as `offline_access`.
 
     `identity_assertion_enabled` advertises and accepts the SEP-990 ID-JAG grant (RFC 7523
     jwt-bearer); the provider must implement `exchange_identity_assertion` for the endpoint to
-    issue tokens.
+    issue tokens. `validate_token_resource` makes the bearer gate refuse tokens whose verifier
+    does not report them as issued for the resource URL.
     """
     required = list(required_scopes)
     valid = list(valid_scopes) if valid_scopes is not None else required
@@ -202,10 +206,12 @@ def auth_settings(
         issuer_url=AnyHttpUrl(BASE_URL),
         resource_server_url=AnyHttpUrl(f"{BASE_URL}/mcp"),
         required_scopes=required,
+        scopes_supported=scopes_supported,
+        validate_token_resource=validate_token_resource,
         client_registration_options=ClientRegistrationOptions(
             enabled=True, valid_scopes=valid, default_scopes=required
         ),
-        revocation_options=RevocationOptions(enabled=False),
+        revocation_options=RevocationOptions(enabled=revocation_enabled),
         identity_assertion_enabled=identity_assertion_enabled,
     )
 
@@ -278,9 +284,9 @@ class _FirstChallenge:
     """ASGI shim that answers the first request to a path with 401 + a given WWW-Authenticate.
 
     Subsequent requests pass through to the wrapped app. Used to make the initial 401 carry
-    parameters (such as `scope=`) that the SDK's own bearer middleware cannot be configured
-    to emit, so client behaviour driven by those parameters is reachable end to end. Reserve
-    this pattern for behaviour the real server cannot be made to produce.
+    parameters (such as a `scope=` that differs from the metadata) that the SDK's own server cannot
+    be configured to emit, so client behaviour driven by those parameters is reachable end to end.
+    Reserve this pattern for behaviour the real server cannot be made to produce.
     """
 
     app: ASGIApp
@@ -312,8 +318,8 @@ def step_up_shim(www_authenticate: str, *, on_nth_authenticated_post: int = 2) -
     """Build an `app_shim` that 403s the Nth authenticated POST to `/mcp` with the given challenge.
 
     Subsequent requests pass through. Used to drive the client's `insufficient_scope` step-up
-    handling: the SDK's bearer middleware never emits `scope=` in its 403 challenge (see the
-    divergence on `hosting:auth:scope-403`), so the test supplies the 403 itself. Reserve this
+    handling: the SDK's bearer middleware requires the same scopes of every request and never
+    asks for more mid-session, so the test supplies the 403 itself. Reserve this
     pattern for behaviour the real server cannot be made to produce.
 
     The default `on_nth_authenticated_post=2` targets the `notifications/initialized` POST: the
@@ -359,7 +365,7 @@ def m2m_token_shim(provider: InMemoryAuthorizationServerProvider, *, scopes: lis
     """Build an `app_shim` that handles `grant_type=client_credentials` at `/token`.
 
     The SDK server's `TokenHandler` only routes `authorization_code` and `refresh_token`, so a
-    `client_credentials` request would fail discriminator validation. This shim mints a token via
+    `client_credentials` request would get `unsupported_grant_type`. This shim mints a token via
     `provider.mint_access_token` so the M2M client providers can complete e2e against the real
     bearer middleware. The shim is harness; the SDK-under-test is the client provider, whose
     outbound `/token` body the test asserts. The shim does not authenticate the client (no
@@ -406,21 +412,27 @@ async def connect_with_oauth(
     server: Server,
     *,
     provider: InMemoryAuthorizationServerProvider,
+    server_url: str = f"{BASE_URL}/mcp",
     settings: AuthSettings | None = None,
     storage: InMemoryTokenStorage | None = None,
     client_metadata: OAuthClientMetadata | None = None,
     client_metadata_url: str | None = None,
     headless: HeadlessOAuth | None = None,
     auth: httpx2.Auth | None = None,
+    headers: httpx2.Headers | None = None,
     verify_tokens: bool = True,
     app_shim: Callable[[ASGIApp], ASGIApp] | None = None,
     on_request: Callable[[httpx2.Request], None] | None = None,
+    mode: str = "legacy",
+    read_timeout_seconds: float | None = None,
+    json_response: bool = False,
 ) -> AsyncIterator[tuple[Client, HeadlessOAuth]]:
     """Connect a `Client` to a server's bearer-gated streamable-HTTP app, completing OAuth in process.
 
     Yields the connected `Client` and the `HeadlessOAuth` whose `authorize_url` records what the
     SDK put on the authorize request. `on_request` records every HTTP request the underlying
-    `httpx2.AsyncClient` issues, including those yielded from inside the auth flow.
+    `httpx2.AsyncClient` issues, including those yielded from inside the auth flow. `headers` are
+    that client's default headers.
 
     `headless`: supply a pre-configured `HeadlessOAuth` to override the callback behaviour
     (state mismatch, error redirects). `verify_tokens=False` mounts the MCP endpoint without
@@ -430,8 +442,8 @@ async def connect_with_oauth(
 
     `auth`: supply a pre-built `httpx2.Auth` (such as `ClientCredentialsOAuthProvider`) to use
     instead of constructing the default `OAuthClientProvider`; in that case `storage`,
-    `client_metadata`, `client_metadata_url`, and `headless` are unused (the yielded
-    `HeadlessOAuth` is never invoked and its `authorize_url` stays None).
+    `client_metadata` and `client_metadata_url` are unused, and `headless` is invoked only if
+    `auth` was built with its handlers.
     """
     settings = settings if settings is not None else auth_settings()
     storage = storage if storage is not None else InMemoryTokenStorage()
@@ -442,7 +454,7 @@ async def connect_with_oauth(
         auth
         if auth is not None
         else OAuthClientProvider(
-            server_url=f"{BASE_URL}/mcp",
+            server_url=server_url,
             client_metadata=client_metadata,
             storage=storage,
             redirect_handler=headless.redirect_handler,
@@ -452,6 +464,7 @@ async def connect_with_oauth(
     )
 
     app: ASGIApp = server.streamable_http_app(
+        json_response=json_response,
         auth=settings,
         token_verifier=ProviderTokenVerifier(provider) if verify_tokens else None,
         auth_server_provider=provider,
@@ -473,12 +486,20 @@ async def connect_with_oauth(
         await stack.enter_async_context(server.session_manager.run())
         http_client = await stack.enter_async_context(
             httpx2.AsyncClient(
-                transport=StreamingASGITransport(app), base_url=BASE_URL, auth=oauth, event_hooks=event_hooks
+                transport=StreamingASGITransport(app),
+                base_url=BASE_URL,
+                auth=oauth,
+                headers=headers,
+                event_hooks=event_hooks,
             )
         )
         headless.bind(http_client)
         client = await stack.enter_async_context(
-            # The auth flow tests snapshot the legacy initialize-handshake HTTP shape.
-            Client(streamable_http_client(f"{BASE_URL}/mcp", http_client=http_client), mode="legacy")
+            # The auth flow tests snapshot the legacy initialize-handshake HTTP shape, hence the default mode.
+            Client(
+                streamable_http_client(server_url, http_client=http_client),
+                mode=mode,
+                read_timeout_seconds=read_timeout_seconds,
+            )
         )
         yield client, headless

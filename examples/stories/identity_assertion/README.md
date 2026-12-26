@@ -28,7 +28,7 @@ SERVER_PID=$!
 uv run python -m stories.identity_assertion.client --http http://127.0.0.1:8000/mcp
 ```
 
-`Client(url)` has no `auth=` passthrough, so both runners thread the module's
+Both runners thread the module's
 `build_auth` export (an `IdentityAssertionOAuthProvider`) onto the
 `httpx2.AsyncClient` underneath the transport and hand `main` a target that is
 already routed through it.
@@ -87,7 +87,7 @@ kill "$SERVER_PID"
   `exp` has passed and expires tokens out of its own store.
 - `transport_security=NO_DNS_REBIND` is harness-only; drop it for a real
   deployment.
-- Auth is HTTP-only; over stdio or the in-memory transport there is no gate.
+- Auth is HTTP-only; over stdio (or the in-memory test transport) there is no gate.
 
 ## Spec
 

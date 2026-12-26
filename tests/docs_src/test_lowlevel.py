@@ -11,9 +11,10 @@ from mcp_types import (
     RequestParams,
     TextContent,
 )
+from starlette.routing import Route
 
 from docs_src.lowlevel import tutorial001, tutorial002, tutorial003, tutorial004, tutorial005, tutorial006
-from mcp import Client, MCPError
+from mcp import Client, MCPError, Method
 from mcp.server import Server, ServerRequestContext
 
 # See test_index.py for why this is a per-module mark and not a conftest hook.
@@ -43,6 +44,13 @@ async def test_the_client_does_not_care_which_server_class_it_connects_to() -> N
         assert not result.is_error
         assert result.content == [TextContent(type="text", text="Found 3 books matching 'dune' (showing up to 5).")]
         assert result.structured_content is None
+
+
+def test_the_last_line_is_an_asgi_app_uvicorn_can_serve() -> None:
+    """tutorial001: the Try-it's `uvicorn server:app` target is a Starlette app with one route at `/mcp`."""
+    (route,) = tutorial001.app.routes
+    assert isinstance(route, Route)
+    assert route.path == "/mcp"
 
 
 async def test_only_the_handlers_you_passed_become_capabilities() -> None:
@@ -151,6 +159,18 @@ async def test_a_custom_method_never_changes_the_advertised_capabilities() -> No
     """tutorial006: only the spec's method families map to capabilities. `bookshop/reindex` is invisible."""
     async with Client(tutorial006.server) as client:
         assert client.server_capabilities.model_dump(exclude_none=True) == snapshot({"tools": {"list_changed": False}})
+
+
+async def test_a_client_gets_a_typed_result_however_the_handler_was_registered() -> None:
+    """The page's `Method` snippet, against tutorial006 as written and against a server that uses `add_method`."""
+    reindex = Method("bookshop/reindex", tutorial006.ReindexParams, tutorial006.ReindexResult)
+    with_method = Server("Bookshop")
+    with_method.add_method(reindex, tutorial006.reindex)
+
+    for server in (tutorial006.server, with_method):
+        async with Client(server) as client:
+            result = await client.request(reindex, tutorial006.ReindexParams(full=True))
+        assert result == tutorial006.ReindexResult(indexed=3)
 
 
 def test_initialize_is_reserved() -> None:

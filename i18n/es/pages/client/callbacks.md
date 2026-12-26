@@ -1,6 +1,6 @@
 ---
 translation:
-  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, e9be7a8d0eb0a456, 565890a636288ecf, 6af7e49db9129ec3, 06b0238c174186af, 90c6043be435fcb0]
+  sections: [adf3c545b5be46b6, 916cd3ab1c03f461, 32ef568335dd95a7, 54c684b5a91db504, 6af7e49db9129ec3, 06b0238c174186af, 0abc5ea5cb7ff6b3]
   tool: 1
 ---
 # Callbacks del cliente {#client-callbacks}
@@ -63,7 +63,7 @@ Un `tools/call` tuyo, un `elicitation/create` de vuelta desde el servidor, respo
     `mode="legacy"` en la llamada a `Client(...)` hace trabajo real. Por defecto, `Client(...)` negocia la ruta
     moderna del protocolo, y esa ruta no tiene canal de retorno (back-channel) para las solicitudes del servidor al cliente: `ctx.elicit`
     falla antes de que tu callback llegue a ejecutarse. No lo decide el transporte; lo decide el protocolo
-    negociado, tanto en memoria como a través de una URL. Fija `mode="legacy"` siempre que tu cliente tenga
+    negociado. Fija `mode="legacy"` siempre que tu cliente tenga
     que responder a una; todas las pruebas detrás de esta página lo hacen. **[Versiones del protocolo](../protocol-versions.md)** tiene todos los detalles.
 
     En una sesión 2026-07-28 el callback no está muerto, se alimenta de otra forma: cuando una herramienta devuelve un
@@ -83,7 +83,7 @@ Cuando un cliente se conecta declara sus `capabilities`, la imagen especular de 
 | `list_roots_callback=` | `"roots": {"listChanged": true}` |
 | ninguno de ellos | `{}` |
 
-Las subcapacidades de muestreo (sampling) son el único refinamiento: pasa `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` junto con `sampling_callback` cuando tu muestreador maneja los parámetros `tools` / `tool_choice`. Los servidores deben ver `sampling.tools` declarado antes de poder enviarlos.
+El muestreo (sampling) tiene subcapacidades: pasa `sampling_capabilities=SamplingCapability(tools=SamplingToolsCapability())` junto con `sampling_callback` cuando tu muestreador maneja los parámetros `tools` / `tool_choice`. Los servidores deben ver `sampling.tools` declarado antes de poder enviarlos.
 
 `logging_callback` y `message_handler` no están en la tabla. Manejan notificaciones, y las notificaciones no necesitan ninguna capacidad.
 
@@ -115,6 +115,22 @@ Pasa los tres callbacks y obtienes `['elicitation', 'sampling', 'roots']`. No pa
     Eso es un error de protocolo (`-32600`, *invalid request*), no un error de herramienta: no hay nada que
     el modelo pueda leer y reintentar. Por eso vale la pena tener `client_features`: un servidor bien educado
     comprueba antes de preguntar.
+
+### Declarar un solo modo de elicitación {#declare-only-one-elicitation-mode}
+
+Quizá tu cliente pueda mostrar un formulario, pero no tenga forma de abrir una URL. Indícalo con `elicitation_capabilities`:
+
+```python title="client.py" hl_lines="5 20"
+--8<-- "docs_src/client_callbacks/tutorial005.py"
+```
+
+Ahora el cliente declara `"elicitation": {"form": {}}`. Para declarar solo el modo URL, usa `url=UrlElicitationCapability()` en lugar de `form=`.
+
+Si un servidor envía una solicitud de elicitación en un modo que no declaraste, tu callback no se ejecuta. El SDK rechaza la solicitud por ti, con `-32602` (*invalid params*):
+
+```text
+MCPError: Elicitation mode 'url' not supported
+```
 
 ## El par obsoleto {#the-deprecated-pair}
 
@@ -151,4 +167,4 @@ Dos más. Ninguno declara nada.
 * `sampling_callback` y `list_roots_callback` funcionan igual pero atienden funcionalidades obsoletas; los servidores modernos usan solicitudes de varias idas y vueltas en su lugar.
 * `logging_callback` y `message_handler` reciben notificaciones. No declaran nada.
 
-El primer argumento de `Client(...)` es un objeto de transporte. **[Transportes del cliente](transports.md)** cubre todos los tipos.
+El primer argumento de `Client(...)` elige el transporte. **[Transportes del cliente](transports.md)** cubre todos los tipos.
